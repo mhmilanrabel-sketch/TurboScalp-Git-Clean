@@ -1,0 +1,2944 @@
+diff --git a/server/agent/agent.test.ts b/server/agent/agent.test.ts
+index 6ad8fce..30b78b1 100644
+--- a/server/agent/agent.test.ts
++++ b/server/agent/agent.test.ts
+@@ -13,88 +13,96 @@ import path from 'node:path';
+ 
+ const tempJournal = path.join(
+   os.tmpdir(),
+   `turboscalp-agent-suite-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
+ );
+ const tempGeminiQuota = path.join(
+   os.tmpdir(),
+   `turboscalp-agent-gemini-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
+ );
+ process.env.TURBOSCALP_AGENT_STORAGE_FILE = tempJournal;
+ process.env.TURBOSCALP_GEMINI_STATE_FILE = tempGeminiQuota;
+ 
+ import { filterClosedCandles, type RawKline } from '../quantRoutes.js';
+ import {
+   buildProtectiveAlgoParams,
+   executeApprovedOrder,
+   extractFillMetrics,
+   type BinanceRequestFn,
+ } from './executionManager.js';
+ import {
+   clearGeminiAnalystCache,
+   runGeminiMarketAnalysis,
+   validateGeminiPayloadSchema,
+ } from './geminiAnalyst.js';
+ import { detectUnusualActivity } from './marketDiscovery.js';
+ import { analyzeMarketQuantitatively } from './quantAnalyst.js';
+ import {
+   evaluateRisk,
+   floorToStep,
+   HARD_RISK_CONSTANTS,
+   roundPriceToTick,
+   type ExchangeSymbolFilter,
+   type RiskEvaluationInput,
+ } from './riskManager.js';
+ import {
+   ensureAgentStorageLoaded,
+   getActiveTradeRecord,
+   getCriticalErrors,
+   getPerformanceSummary,
+   getSymbolCooldown,
++  getLearningSamples,
++  recordTradeClosed,
++  recordTradeOpened,
++  recordManualTradeReconciliation,
+   DEFAULT_AGENT_CONFIG,
+   sanitizeConfig,
+   notifyTelegramEvent,
+   syncDailyEquity,
+ } from './agentStorage.js';
+ import {
+   markUncertainStartupTrades,
+   reconcilePositionAndOrders,
++  verifyClosingFills,
++  verifyEntryFills,
++  resolveBotExitOrderIds,
++  cancelRemainingProtectiveAlgosAfterFlat,
+ } from './tradeMonitor.js';
+ 
+ function makeCandles(
+   count: number,
+   intervalMs: number,
+   startPrice: number,
+   step: number,
+   endMs: number,
+   spikeLastVol = false
+ ): RawKline[] {
+   const out: RawKline[] = [];
+   const startOpen = endMs - count * intervalMs;
+   for (let i = 0; i < count; i++) {
+     const openTime = startOpen + i * intervalMs;
+     const closeTime = openTime + intervalMs - 1;
+     const open = Math.max(1, startPrice + i * step);
+     const close = Math.max(1, open + step * 0.92);
+     const high = Math.max(open, close) + Math.abs(step) * 0.5 + 0.1;
+     const low = Math.max(0.5, Math.min(open, close) - Math.abs(step) * 0.5 - 0.1);
+     const isLast = i === count - 1;
+     out.push({
+       openTime,
+       open,
+       high,
+       low,
+       close: isLast ? close + (step >= 0 ? 1 : -1) * Math.abs(step) * 2.5 : close,
+       volume: isLast && spikeLastVol ? 9000 : 1200 + (i % 4) * 50,
+       closeTime,
+     });
+   }
+   return out;
+ }
+ 
+ const BTC_FILTER: ExchangeSymbolFilter = {
+   symbol: 'BTCUSDT',
+   status: 'TRADING',
+   contractType: 'PERPETUAL',
+   quoteAsset: 'USDT',
+   tickSize: 0.1,
+   stepSize: 0.001,
+@@ -366,297 +374,757 @@ test('TEST 4: Paper-trading closed-candle simulation enforces limits without exc
+       executionLocked: false,
+       inFlightSymbols: new Set(),
+       requireAiApproval: true,
+       nowMs: cutoff + 1000,
+     });
+     if (decision.approved) executedSimTrades++;
+   }
+   assert.ok(executedSimTrades >= 1);
+ });
+ 
+ test('TEST 5 & 6: Execution Agent Hedge/One-Way Algo Exits, Partial Fill, Ambiguous Entry Recovery & SL Failure Rollback', async () => {
+   await ensureAgentStorageLoaded();
+ 
+   // Verify Hedge Mode Algo parameters adhere strictly to Binance rules (no quantity/reduceOnly when closePosition=true, triggerPrice used)
+   const hedgeStop = buildProtectiveAlgoParams({
+     symbol: 'BTCUSDT',
+     entrySide: 'BUY',
+     positionMode: 'HEDGE',
+     positionSide: 'LONG',
+     type: 'STOP_MARKET',
+     triggerPrice: '49500.0',
+     clientAlgoId: 'SL_1',
+   });
+   assert.equal(hedgeStop.algoType, 'CONDITIONAL');
+   assert.equal(hedgeStop.side, 'SELL');
+   assert.equal(hedgeStop.positionSide, 'LONG');
+   assert.equal(hedgeStop.triggerPrice, '49500.0');
+   assert.equal(hedgeStop.workingType, 'MARK_PRICE');
+   assert.equal(hedgeStop.closePosition, 'true');
+   assert.equal((hedgeStop as any).quantity, undefined);
+   assert.equal((hedgeStop as any).reduceOnly, undefined);
+   assert.equal((hedgeStop as any).stopPrice, undefined);
+ 
+   const fill = extractFillMetrics(
+     { orderId: 901, status: 'PARTIALLY_FILLED', executedQty: '0.001', avgPrice: '50010.0' },
+     50_000
+   );
+   assert.equal(fill.executedQty, 0.001);
+   assert.equal(fill.avgPrice, 50_010);
+ 
+-  // Rollback test: SL succeeds, TP fails -> must cancel SL, MARKET close position, verify flat, pause engine, record CRITICAL error
++  // Rollback test: SL succeeds, TP fails -> preserve SL, attempt MARKET close, keep recovery locked, pause engine, record CRITICAL error
+   const decision = evaluateRisk(makeRiskInput());
+   assert.equal(decision.approved, true);
+ 
+   let canceledAlgo = false;
+   let marketCloseCalled = false;
+   let pausedCalled = false;
+ 
+   const mockBinance = (async (method: string, endpoint: string, params?: Record<string, any>): Promise<any> => {
+     if (endpoint === '/fapi/v1/positionSide/dual') return { dualSidePosition: false };
+     if (endpoint === '/fapi/v1/leverage') return { leverage: 1 };
+     if (method === 'POST' && endpoint === '/fapi/v1/order' && params?.side === 'BUY') {
+       return { orderId: 555, status: 'FILLED', executedQty: '0.002', avgPrice: '50000' };
+     }
+     if (method === 'POST' && endpoint === '/fapi/v1/algoOrder' && params?.type === 'STOP_MARKET') {
+       return { algoId: 777, clientAlgoId: params.clientAlgoId };
+     }
+     if (method === 'POST' && endpoint === '/fapi/v1/algoOrder' && params?.type === 'TAKE_PROFIT_MARKET') {
+       throw new Error('Binance Demo -2021 Order would immediately trigger');
+     }
+     if (method === 'DELETE' && endpoint === '/fapi/v1/algoOrder') {
+       canceledAlgo = true;
+       return { success: true };
+     }
+     if (method === 'POST' && endpoint === '/fapi/v1/order' && params?.side === 'SELL') {
+       marketCloseCalled = true;
+       return { orderId: 556, status: 'FILLED', executedQty: '0.002' };
+     }
+     if (method === 'GET' && endpoint === '/fapi/v3/positionRisk') {
+       return [{ symbol: 'BTCUSDT', positionAmt: '0' }];
+     }
+     return {};
+   }) as BinanceRequestFn;
+ 
+   const quantMock = analyzeMarketQuantitatively(
+     {
+       symbol: 'BTCUSDT',
+       priceChangePercent: 3.1,
+       quoteVolume: 200_000_000,
+       candles5m: makeCandles(70, 5 * 60_000, 100, 0.25, 1_750_000_000_000, true),
+       candles15m: makeCandles(70, 15 * 60_000, 100, 0.75, 1_750_000_000_000, true),
+       unusualVolume: true,
+       unusualVolatility: false,
+       latestClosedCandleTime: 1_749_999_999_999,
+       fetchedAt: 1_750_000_000_000,
+     },
+     65
+   );
+ 
+   const rollbackOutcome = await executeApprovedOrder(
+     decision,
+     quantMock,
+     makeRiskInput().aiAnalysis!,
+     BTC_FILTER,
+     {
+       credentials: { apiKey: 'demo-key', apiSecret: 'demo-secret' },
+       binanceRequest: mockBinance,
+       inFlightSymbols: new Set(),
+       onPauseRequired: () => {
+         pausedCalled = true;
+       },
+     }
+   );
+ 
+   assert.equal(rollbackOutcome.success, false);
+-  assert.equal(canceledAlgo, true);
++  assert.equal(canceledAlgo, false); // Protective Algo cancellation is prohibited in rollback
+   assert.equal(marketCloseCalled, true);
+   assert.equal(pausedCalled, true);
+-  assert.equal(rollbackOutcome.tradeRecord?.executionStatus, 'ROLLBACK_CLOSED');
++  assert.equal(rollbackOutcome.tradeRecord?.executionStatus, 'UNCERTAIN_RECOVERY_NEEDED');
++  assert.equal(getActiveTradeRecord()?.id, rollbackOutcome.tradeRecord?.id);
++  assert.equal(rollbackOutcome.tradeRecord?.financialsVerified, false);
++  assert.equal(rollbackOutcome.tradeRecord?.realizedPnl, null);
++  assert.equal(rollbackOutcome.tradeRecord?.netPnl, null);
++  assert.equal(
++    getLearningSamples(20).some(
++      (sample) => sample.tradeId === rollbackOutcome.tradeRecord?.id
++    ),
++    false
++  );
+   assert.ok(getCriticalErrors().length >= 1);
+ 
+   // Verify duplicate clientOrderId is blocked after rollback recorded it
+   const dupBlocked = await executeApprovedOrder(
+     decision,
+     quantMock,
+     makeRiskInput().aiAnalysis!,
+     BTC_FILTER,
+     {
+       credentials: { apiKey: 'demo-key', apiSecret: 'demo-secret' },
+       binanceRequest: mockBinance,
+       inFlightSymbols: new Set(),
+       onPauseRequired: () => {},
+     }
+   );
+   assert.equal(dupBlocked.success, false);
+   assert.match(dupBlocked.error || '', /Duplicate execution blocked/i);
+ });
+ 
+ test('TEST 7 & 8: Successful Demo Entry + Protective Algo Verify + Monitor Closure + Cooldown + Non-blocking Telegram', async () => {
+   await ensureAgentStorageLoaded();
+   syncDailyEquity(10_000);
+ 
+   const freshInput = makeRiskInput();
+   freshInput.proposedClientOrderId = 'TS_BTCUSDT_TEST7';
+   const decision = evaluateRisk(freshInput);
+   assert.equal(decision.approved, true);
+ 
+   let positionOpenOnExchange = true;
+   let canceledCount = 0;
+ 
+   const mockExchange = (async (method: string, endpoint: string, params?: Record<string, any>): Promise<any> => {
+     if (endpoint === '/fapi/v1/positionSide/dual') return { dualSidePosition: true };
+     if (endpoint === '/fapi/v1/leverage') return { leverage: 1 };
++    if (method === 'GET' && endpoint === '/fapi/v1/order') {
++      return {
++        symbol: 'BTCUSDT', orderId: Number(params?.orderId), clientOrderId: 'algo-child-3002',
++        side: 'SELL', positionSide: 'LONG', status: 'FILLED', executedQty: '0.002',
++      };
++    }
+     if (method === 'POST' && endpoint === '/fapi/v1/order') {
+       return { orderId: 1001, status: 'FILLED', executedQty: '0.002', avgPrice: '50000' };
+     }
+     if (method === 'POST' && endpoint === '/fapi/v1/algoOrder') {
+       return {
+         algoId: params?.type === 'STOP_MARKET' ? 2001 : 2002,
+         clientAlgoId: params?.clientAlgoId,
+       };
+     }
+     if (method === 'GET' && endpoint === '/fapi/v1/openAlgoOrders') {
+       return positionOpenOnExchange
+         ? [
+             { symbol: 'BTCUSDT', algoId: 2001, clientAlgoId: params?.clientAlgoId || '' },
+             { symbol: 'BTCUSDT', algoId: 2002, clientAlgoId: params?.clientAlgoId || '' },
+           ]
+         : [];
+     }
+     if (endpoint === '/fapi/v3/account') {
+       return {
+         totalWalletBalance: '10001.70',
+         availableBalance: '10001.70',
+         totalUnrealizedProfit: '0',
+       };
+     }
+     if (endpoint === '/fapi/v1/accountConfig') {
+       return {
+         canTrade: true,
+         canDeposit: true,
+         canWithdraw: true,
+         dualSidePosition: true,
+         multiAssetsMargin: false,
+         feeTier: 0,
+       };
+     }
+     if (endpoint === '/fapi/v3/positionRisk') {
+       return positionOpenOnExchange
+         ? [
+             {
+               symbol: 'BTCUSDT',
+               positionSide: 'LONG',
+               positionAmt: '0.002',
+               entryPrice: '50000',
+               markPrice: '50400',
+               unRealizedProfit: '0.80',
+               leverage: '1',
+             },
+           ]
+         : [];
+     }
+     if (endpoint === '/fapi/v1/openOrders') return [];
++    if (method === 'GET' && endpoint === '/fapi/v1/algoOrder') {
++      const isStop = String(params?.algoId) === '2001';
++      return {
++        symbol: 'BTCUSDT',
++        algoId: isStop ? 2001 : 2002,
++        clientAlgoId: isStop ? recordedClientAlgoIds[0] : recordedClientAlgoIds[1],
++        side: 'SELL',
++        positionSide: 'LONG',
++        algoStatus: isStop ? 'CANCELED' : 'TRIGGERED',
++        actualOrderId: isStop ? '' : '3002',
++      };
++    }
+     if (endpoint === '/fapi/v1/income') {
+-      return [
+-        { incomeType: 'REALIZED_PNL', income: '1.80' },
+-        { incomeType: 'COMMISSION', income: '-0.08' },
+-        { incomeType: 'FUNDING_FEE', income: '-0.02' },
+-      ];
++      return [];
+     }
+     if (endpoint === '/fapi/v1/userTrades') {
+-      return [{ price: '50900' }];
++      if (String(params?.orderId) === '1001') {
++        return [{
++          symbol: 'BTCUSDT',
++          id: 90000,
++          orderId: 1001,
++          side: 'BUY',
++          positionSide: 'LONG',
++          qty: '0.002',
++          price: '50000',
++          realizedPnl: '0',
++          commission: '0.04',
++          commissionAsset: 'USDT',
++          marginAsset: 'USDT',
++          time: Date.now(),
++        }];
++      }
++      return [{
++        symbol: 'BTCUSDT',
++        id: 90001,
++        orderId: '3002',
++        side: 'SELL',
++        positionSide: 'LONG',
++        qty: '0.002',
++        price: '50900',
++        realizedPnl: '1.80',
++        commission: '0.08',
++        commissionAsset: 'USDT',
++        marginAsset: 'USDT',
++        time: Date.now(),
++      }];
+     }
+     if (method === 'DELETE' && endpoint === '/fapi/v1/algoOrder') {
+       canceledCount++;
+       return { success: true };
+     }
+     return {};
+   }) as BinanceRequestFn;
+ 
+   // Customize openAlgoOrders mock to return exact clientAlgoIds created by executionManager
+   const recordedClientAlgoIds: string[] = [];
+   const wrappedExchange = (async (method: any, endpoint: string, params?: Record<string, any>, signed?: boolean, creds?: any): Promise<any> => {
+     if (method === 'POST' && endpoint === '/fapi/v1/algoOrder' && params?.clientAlgoId) {
+       recordedClientAlgoIds.push(params.clientAlgoId);
+     }
+     if (method === 'GET' && endpoint === '/fapi/v1/openAlgoOrders') {
+       return recordedClientAlgoIds.map((id, idx) => ({
+         symbol: 'BTCUSDT',
+         algoId: 2001 + idx,
+         clientAlgoId: id,
+       }));
+     }
+     return mockExchange(method, endpoint, params, signed, creds);
+   }) as BinanceRequestFn;
+ 
+   const quantMock = analyzeMarketQuantitatively(
+     {
+       symbol: 'BTCUSDT',
+       priceChangePercent: 3.1,
+       quoteVolume: 200_000_000,
+       candles5m: makeCandles(70, 5 * 60_000, 100, 0.25, 1_750_000_000_000, true),
+       candles15m: makeCandles(70, 15 * 60_000, 100, 0.75, 1_750_000_000_000, true),
+       unusualVolume: true,
+       unusualVolatility: false,
+       latestClosedCandleTime: 1_749_999_999_999,
+       fetchedAt: 1_750_000_000_000,
+     },
+     65
+   );
+ 
+   const execRes = await executeApprovedOrder(
+     decision,
+     quantMock,
+     makeRiskInput().aiAnalysis!,
+     BTC_FILTER,
+     {
+       credentials: { apiKey: 'demo-key', apiSecret: 'demo-secret' },
+       binanceRequest: wrappedExchange,
+       inFlightSymbols: new Set(),
+       onPauseRequired: () => {},
+     }
+   );
+   assert.equal(execRes.success, true);
+   assert.equal(execRes.tradeRecord?.positionMode, 'HEDGE');
+   assert.equal(execRes.tradeRecord?.positionSide, 'LONG');
+   assert.equal(execRes.tradeRecord?.stopStatus, 'ARMED');
+   assert.equal(execRes.tradeRecord?.takeProfitStatus, 'ARMED');
+   assert.ok(getActiveTradeRecord() !== null);
+ 
++  // Pure reconciliation checks: only exact order/side/position/quantity/assets qualify.
++  const exactFill = {
++    symbol: 'BTCUSDT',
++    id: 90001,
++    orderId: '3002',
++    side: 'SELL',
++    positionSide: 'LONG',
++    qty: '0.002',
++    price: '50900',
++    realizedPnl: '1.80',
++    commission: '0.08',
++    commissionAsset: 'USDT',
++    marginAsset: 'USDT',
++    time: Date.now(),
++  };
++  const exactEntryFill = {
++    ...exactFill,
++    id: 90000,
++    orderId: String(execRes.tradeRecord!.entryOrderId),
++    side: 'BUY',
++    positionSide: 'LONG',
++    qty: '0.002',
++    price: '50000',
++    realizedPnl: '0',
++    commission: '0.04',
++    time: execRes.tradeRecord!.openedAt - 1000,
++  };
++  assert.equal(verifyEntryFills(execRes.tradeRecord!, [exactEntryFill], Date.now() + 1000), 0.04);
++  assert.equal(execRes.tradeRecord!.entryExecutedQuantity, '0.002');
++  assert.equal(execRes.tradeRecord!.remainingPositionQuantity, '0.002');
++
++  // Regression: a partially reduced live position must not overwrite original entry size.
++  // The split fills below represent one prior bot-owned partial exit and the final exit.
++  const partiallyReducedRecord = {
++    ...execRes.tradeRecord!,
++    executedQuantity: '0.001',
++    entryExecutedQuantity: '0.002',
++    remainingPositionQuantity: '0.001',
++  };
++  const splitEntryFills = [
++    { ...exactEntryFill, id: 90010, qty: '0.001', commission: '0.02' },
++    { ...exactEntryFill, id: 90011, qty: '0.001', commission: '0.02' },
++  ];
++  assert.equal(
++    verifyEntryFills(partiallyReducedRecord, splitEntryFills, Date.now() + 1000),
++    0.04
++  );
++  const splitExitFills = [
++    { ...exactFill, id: 90020, orderId: '3002', qty: '0.001', realizedPnl: '0.9', commission: '0.04' },
++    { ...exactFill, id: 90021, orderId: '3003', qty: '0.001', realizedPnl: '0.9', commission: '0.04' },
++  ];
++  const splitClose = verifyClosingFills(
++    partiallyReducedRecord,
++    ['3002', '3003'],
++    { '3002': 0.001, '3003': 0.001 },
++    splitExitFills,
++    [],
++    Date.now() + 1000
++  );
++  assert.equal(splitClose.realizedPnl, 1.8);
++  assert.equal(splitClose.tradingFees, 0.08);
++
++  // Legacy records without an immutable original quantity fail closed for automatic verification.
++  assert.throws(
++    () => verifyEntryFills(
++      { ...execRes.tradeRecord!, entryExecutedQuantity: undefined },
++      [exactEntryFill],
++      Date.now() + 1000
++    ),
++    /immutable original entry quantity/i
++  );
++  assert.throws(
++    () => verifyClosingFills(
++      { ...execRes.tradeRecord!, entryExecutedQuantity: undefined },
++      ['3002'],
++      { '3002': 0.002 },
++      [exactFill],
++      [],
++      Date.now() + 1000
++    ),
++    /immutable original entry quantity/i
++  );
++  assert.throws(
++    () => verifyEntryFills(execRes.tradeRecord!, [{ ...exactEntryFill, side: 'SELL' }], Date.now() + 1000),
++    /entry fill side mismatch/i
++  );
++  assert.throws(
++    () => verifyEntryFills(execRes.tradeRecord!, [{ ...exactEntryFill, qty: '0.001' }], Date.now() + 1000),
++    /entry fill quantity mismatch/i
++  );
++  const verifiedExact = verifyClosingFills(
++    execRes.tradeRecord!, ['3002'], { '3002': 0.002 }, [exactFill], [], Date.now() + 1000
++  );
++  assert.equal(verifiedExact.realizedPnl, 1.8);
++  assert.equal(verifiedExact.tradingFees, 0.08);
++  assert.equal(verifiedExact.exitPrice, 50900);
++  const splitCloseFills = [
++    { ...exactFill, id: 90001, orderId: '3002', qty: '0.0015' },
++    { ...exactFill, id: 90002, orderId: '3003', qty: '0.0005' },
++  ];
++  assert.throws(
++    () => verifyClosingFills(
++      execRes.tradeRecord!, ['3002', '3003'], { '3002': 0.001, '3003': 0.001 },
++      splitCloseFills, [], Date.now() + 1000
++    ),
++    /per-order executed quantity mismatch/i
++  );
++  assert.throws(
++    () => verifyClosingFills(execRes.tradeRecord!, ['3002'], { '3002': 0.002 }, [{ ...exactFill, orderId: '9999' }], [], Date.now() + 1000),
++    /exact closing order IDs/i
++  );
++  assert.throws(
++    () => verifyClosingFills(execRes.tradeRecord!, ['3002'], { '3002': 0.002 }, [{ ...exactFill, side: 'BUY' }], [], Date.now() + 1000),
++    /side mismatch/i
++  );
++  assert.throws(
++    () => verifyClosingFills(execRes.tradeRecord!, ['3002'], { '3002': 0.002 }, [{ ...exactFill, qty: '0.001' }], [], Date.now() + 1000),
++    /quantity mismatch/i
++  );
++  assert.throws(
++    () => verifyClosingFills(execRes.tradeRecord!, ['3002'], { '3002': 0.002 }, [exactFill], [{ symbol: 'BTCUSDT', incomeType: 'FUNDING_FEE', income: '-0.02', asset: 'USDT', time: Date.now() }], Date.now() + 1000),
++    /cannot be uniquely attributed/i
++  );
++  assert.throws(
++    () => verifyClosingFills(execRes.tradeRecord!, ['3002'], { '3002': 0.002 }, [{ ...exactFill, commissionAsset: 'BNB' }], [], Date.now() + 1000),
++    /asset does not match/i
++  );
++  await assert.rejects(
++    () => resolveBotExitOrderIds(
++      execRes.tradeRecord!,
++      (async (_method: any, _endpoint: any, params?: Record<string, any>) => ({
++        symbol: 'BTCUSDT',
++        algoId: params?.algoId,
++        clientAlgoId: params?.clientAlgoId,
++        algoStatus: 'NEW',
++      })) as BinanceRequestFn,
++      { apiKey: 'demo-key', apiSecret: 'demo-secret' }
++    ),
++    /remains active or unresolved/i
++  );
++
++  // A terminal emergency order with zero fills is verified but excluded;
++  // the triggered Algo child order must independently close the full quantity.
++  const zeroFillEmergencyTrade = {
++    ...execRes.tradeRecord!,
++    emergencyOrderId: 8801,
++    emergencyClientOrderId: 'EMG_ZERO_FILL_TEST',
++    exitOrderIds: [],
++  };
++  const zeroFillResolution = await resolveBotExitOrderIds(
++    zeroFillEmergencyTrade,
++    (async (method: any, endpoint: any, params?: Record<string, any>) => {
++      if (method === 'GET' && endpoint === '/fapi/v1/order') {
++        if (String(params?.orderId) === '8801') {
++          return {
++            symbol: 'BTCUSDT', orderId: 8801, clientOrderId: 'EMG_ZERO_FILL_TEST',
++            side: 'SELL', positionSide: 'LONG', status: 'CANCELED', executedQty: '0',
++          };
++        }
++        return {
++          symbol: 'BTCUSDT', orderId: 3002, clientOrderId: 'algo-child-3002',
++          side: 'SELL', positionSide: 'LONG', status: 'FILLED', executedQty: '0.002',
++        };
++      }
++      if (method === 'GET' && endpoint === '/fapi/v1/algoOrder') {
++        const isStop = String(params?.algoId) === '2001';
++        return {
++          symbol: 'BTCUSDT', algoId: isStop ? 2001 : 2002,
++          clientAlgoId: isStop ? recordedClientAlgoIds[0] : recordedClientAlgoIds[1],
++          algoStatus: isStop ? 'CANCELED' : 'TRIGGERED',
++          actualOrderId: isStop ? '' : '3002',
++        };
++      }
++      throw new Error(`Unexpected mock request ${method} ${endpoint}`);
++    }) as BinanceRequestFn,
++    { apiKey: 'demo-key', apiSecret: 'demo-secret' }
++  );
++  assert.deepEqual(zeroFillResolution.orderIds, ['3002']);
++  assert.equal(zeroFillResolution.executedQtyByOrderId['3002'], 0.002);
++
++  // A zero-fill emergency order that remains NEW is not terminal and keeps recovery locked.
++  await assert.rejects(
++    () => resolveBotExitOrderIds(
++      { ...zeroFillEmergencyTrade, emergencyOrderId: 8802, emergencyClientOrderId: 'EMG_NEW_TEST' },
++      (async (_method: any, _endpoint: any, params?: Record<string, any>) => ({
++        symbol: 'BTCUSDT', orderId: 8802, clientOrderId: 'EMG_NEW_TEST',
++        side: 'SELL', positionSide: 'LONG', status: 'NEW', executedQty: '0',
++      })) as BinanceRequestFn,
++      { apiKey: 'demo-key', apiSecret: 'demo-secret' }
++    ),
++    /remains non-terminal/i
++  );
++
++  // After a fresh exchange-flat snapshot, cancel only a still-NEW bot-owned Algo.
++  // A sibling Algo that already triggered is left for exact child-order reconciliation.
++  const algoFlatCleanupStates: Record<string, string> = { '2001': 'NEW', '2002': 'TRIGGERED' };
++  const algoFlatCleanupDeletes: string[] = [];
++  await cancelRemainingProtectiveAlgosAfterFlat(
++    execRes.tradeRecord!,
++    (async (method: any, endpoint: any, params?: Record<string, any>) => {
++      const id = String(params?.algoId);
++      if (endpoint !== '/fapi/v1/algoOrder') throw new Error(`Unexpected cleanup request ${method} ${endpoint}`);
++      if (method === 'GET') {
++        return {
++          symbol: 'BTCUSDT', algoId: Number(id),
++          clientAlgoId: id === '2001' ? recordedClientAlgoIds[0] : recordedClientAlgoIds[1],
++          side: 'SELL', positionSide: 'LONG', algoStatus: algoFlatCleanupStates[id],
++          actualOrderId: id === '2002' ? '3002' : '',
++        };
++      }
++      if (method === 'DELETE') {
++        algoFlatCleanupDeletes.push(id);
++        algoFlatCleanupStates[id] = 'CANCELED';
++        return { algoId: Number(id), code: '200', msg: 'success' };
++      }
++      throw new Error(`Unexpected cleanup method ${method}`);
++    }) as BinanceRequestFn,
++    { apiKey: 'demo-key', apiSecret: 'demo-secret' }
++  );
++  assert.deepEqual(algoFlatCleanupDeletes, ['2001']);
++  assert.equal(algoFlatCleanupStates['2001'], 'CANCELED');
++  assert.equal(algoFlatCleanupStates['2002'], 'TRIGGERED');
++  assert.equal(execRes.tradeRecord!.stopStatus, 'CANCELLED');
++  assert.equal(execRes.tradeRecord!.stopAlgoExchangeStatus, 'CANCELED');
++  assert.equal(execRes.tradeRecord!.takeProfitStatus, 'TRIGGERED');
++  assert.equal(execRes.tradeRecord!.takeProfitAlgoExchangeStatus, 'TRIGGERED');
++
++  // Reset the stop journal fields to represent a separate cancellation-failure scenario.
++  execRes.tradeRecord!.stopStatus = 'ARMED';
++  delete execRes.tradeRecord!.stopAlgoExchangeStatus;
++
++  // A failed cancel is not treated as success while the exact Algo still reports NEW.
++  let cancelFailureQueries = 0;
++  await assert.rejects(
++    () => cancelRemainingProtectiveAlgosAfterFlat(
++      execRes.tradeRecord!,
++      (async (method: any, endpoint: any, params?: Record<string, any>) => {
++        if (endpoint !== '/fapi/v1/algoOrder') throw new Error(`Unexpected request ${method} ${endpoint}`);
++        if (method === 'DELETE') throw new Error('simulated cancel failure');
++        cancelFailureQueries++;
++        const id = String(params?.algoId);
++        return {
++          symbol: 'BTCUSDT', algoId: Number(id),
++          clientAlgoId: id === '2001' ? recordedClientAlgoIds[0] : recordedClientAlgoIds[1],
++          side: 'SELL', positionSide: 'LONG', algoStatus: 'NEW', actualOrderId: '',
++        };
++      }) as BinanceRequestFn,
++      { apiKey: 'demo-key', apiSecret: 'demo-secret' }
++    ),
++    /still NEW after individual cancellation/i
++  );
++  assert.equal(cancelFailureQueries, 2);
++  assert.equal(execRes.tradeRecord!.stopStatus, 'ARMED');
++  assert.equal(execRes.tradeRecord!.stopAlgoExchangeStatus, 'NEW');
++
++  // If DELETE races with a trigger, accept only a fresh query proving the exact
++  // Algo is TRIGGERED with an actual child order; later code must verify that child.
++  let racedAlgoQueries = 0;
++  await cancelRemainingProtectiveAlgosAfterFlat(
++    execRes.tradeRecord!,
++    (async (method: any, endpoint: any, params?: Record<string, any>) => {
++      if (endpoint !== '/fapi/v1/algoOrder') throw new Error(`Unexpected request ${method} ${endpoint}`);
++      const id = String(params?.algoId);
++      if (method === 'DELETE') throw new Error('simulated trigger/cancel race');
++      racedAlgoQueries++;
++      return {
++        symbol: 'BTCUSDT', algoId: Number(id),
++        clientAlgoId: id === '2001' ? recordedClientAlgoIds[0] : recordedClientAlgoIds[1],
++        side: 'SELL', positionSide: 'LONG',
++        algoStatus: id === '2001' && racedAlgoQueries === 1 ? 'NEW' : (id === '2001' ? 'TRIGGERED' : 'TRIGGERED'),
++        actualOrderId: id === '2001' && racedAlgoQueries === 1 ? '' : '3002',
++      };
++    }) as BinanceRequestFn,
++    { apiKey: 'demo-key', apiSecret: 'demo-secret' }
++  );
++  assert.equal(execRes.tradeRecord!.stopStatus, 'TRIGGERED');
++  assert.equal(execRes.tradeRecord!.stopAlgoExchangeStatus, 'TRIGGERED');
++
++  // Binance can age out canceled/expired no-fill Algo history; never infer its terminal state.
++  await assert.rejects(
++    () => resolveBotExitOrderIds(
++      execRes.tradeRecord!,
++      (async () => { throw new Error('Order does not exist'); }) as BinanceRequestFn,
++      { apiKey: 'demo-key', apiSecret: 'demo-secret' }
++    ),
++    /manual evidence-based recovery workflow/i
++  );
++
+   // Reconcile while open
+   markUncertainStartupTrades(getActiveTradeRecord());
+   const whileOpen = await reconcilePositionAndOrders(
+     wrappedExchange,
+     { apiKey: 'demo-key', apiSecret: 'demo-secret' },
+     30
+   );
+   assert.equal(whileOpen.activeTradeStillOpen, true);
++  assert.equal(execRes.tradeRecord?.executedQuantity, '0.002');
++  assert.equal(execRes.tradeRecord?.entryExecutedQuantity, '0.002');
++  assert.equal(execRes.tradeRecord?.remainingPositionQuantity, '0.002');
+ 
+   // Now simulate TP fill on exchange -> position becomes flat
+   positionOpenOnExchange = false;
+   const afterClose = await reconcilePositionAndOrders(
+     wrappedExchange,
+     { apiKey: 'demo-key', apiSecret: 'demo-secret' },
+     30
+   );
+   assert.equal(afterClose.activeTradeStillOpen, false);
+-  assert.equal(canceledCount, 2); // Both remaining Algo orders canceled cleanly
++  assert.equal(canceledCount, 0); // Reconciliation must never cancel protective algo orders
+   assert.ok(getSymbolCooldown('BTCUSDT') !== null); // 30m cooldown active
+ 
+   const perf = getPerformanceSummary(10_001.7);
+   assert.equal(perf.wins, 1);
+-  assert.equal(perf.totalTradingFees, 0.08);
+-  assert.equal(perf.totalFundingFees, -0.02);
+-  assert.equal(perf.netRealizedPnl, 1.7);
++  const verifiedSample = getLearningSamples(10).find(
++    (sample) => sample.tradeId === execRes.tradeRecord?.id
++  );
++  assert.equal(verifiedSample?.financialsVerified, true);
++  assert.equal(verifiedSample?.netPnl, 1.68);
++
++  // A repeated close for an already-finalized trade must not change PnL or add a sample.
++  const samplesBeforeDuplicateClose = getLearningSamples(10).length;
++  const closedAtBeforeDuplicateClose = execRes.tradeRecord?.closedAt;
++  await recordTradeClosed(execRes.tradeRecord!.id, {
++    status: 'CLOSED',
++    exitPrice: 50900,
++    realizedPnl: 999,
++    tradingFees: 0,
++    fundingFees: 0,
++    closeReason: 'DUPLICATE_CLOSE_REGRESSION_TEST',
++    executionStatus: 'CLOSED',
++    financialsVerified: true,
++  });
++  assert.equal(getLearningSamples(10).length, samplesBeforeDuplicateClose);
++  assert.equal(execRes.tradeRecord?.closedAt, closedAtBeforeDuplicateClose);
++  assert.equal(execRes.tradeRecord?.netPnl, 1.68);
++
++  assert.equal(perf.totalTradingFees, 0.12);
++  assert.equal(perf.totalFundingFees, 0);
++  assert.equal(perf.netRealizedPnl, 1.68);
++
++  // Manual recovery is permitted only with a complete operator attestation and separate evidence references.
++  // It is an internal storage primitive, not an unauthenticated HTTP action.
++  const manualRecoveryTrade = {
++    ...execRes.tradeRecord!,
++    id: `${execRes.tradeRecord!.id}-manual-recovery-test`,
++    status: 'EMERGENCY_CLOSED' as const,
++    executionStatus: 'UNCERTAIN_RECOVERY_NEEDED' as const,
++    emergencyOrderId: 8803,
++    emergencyClientOrderId: 'EMG_MANUAL_RECOVERY_TEST',
++    exitOrderIds: [],
++    financialsVerified: false,
++    realizedPnl: null,
++    netPnl: null,
++    closedAt: Date.now(),
++    closeReason: 'CRITICAL_OPEN_EXPOSURE: manual recovery regression test',
++    manualReconciliation: undefined,
++  };
++  await recordTradeOpened(manualRecoveryTrade);
++  const previousManualRecoveryToken = process.env.TURBOSCALP_MANUAL_RECOVERY_TOKEN;
++  const manualRecoveryTestToken = 'test-only-manual-recovery-token-32chars-minimum';
++  process.env.TURBOSCALP_MANUAL_RECOVERY_TOKEN = manualRecoveryTestToken;
++  const manualEvidence = {
++    confirmation: 'MANUAL_BINANCE_RECONCILIATION_CONFIRMED',
++    authorizationToken: manualRecoveryTestToken,
++    reviewedBy: 'test-reviewer',
++    evidenceReferences: ['binance-order-export-test.csv', 'binance-trade-and-funding-export-test.csv'],
++    entryOrderId: String(manualRecoveryTrade.entryOrderId),
++    closingOrderIds: ['3002'],
++    entryFillCount: 1,
++    closingFillCount: 1,
++    entryQuantity: 0.002,
++    closingQuantity: 0.002,
++    entryCommission: 0.04,
++    entryCommissionAsset: 'USDT',
++    exitCommission: 0.08,
++    exitCommissionAsset: 'USDT',
++    realizedPnl: 1.8,
++    realizedPnlAsset: 'USDT',
++    fundingFees: -0.02,
++    fundingAsset: 'USDT',
++    exitPrice: 50900,
++    settlementAsset: 'USDT',
++    exchangePositionFlat: true,
++    protectiveOrdersTerminal: true,
++    entryFillsVerified: true,
++    closingFillsVerified: true,
++    fundingAttributionVerified: true,
++    noUnmatchedOrders: true,
++    reviewNote: 'Regression test verifies manually reviewed exchange exports and terminal protective orders.',
++  };
++  await assert.rejects(
++    () => recordManualTradeReconciliation(manualRecoveryTrade.id, {
++      ...manualEvidence, protectiveOrdersTerminal: false,
++    }),
++    /all manual evidence confirmations must be true/i
++  );
++  assert.equal(getActiveTradeRecord()?.id, manualRecoveryTrade.id);
++  await assert.rejects(
++    () => recordManualTradeReconciliation(manualRecoveryTrade.id, {
++      ...manualEvidence, authorizationToken: 'incorrect-test-token',
++    }),
++    /authorization token is missing, invalid, or not configured/i
++  );
++  await assert.rejects(
++    () => recordManualTradeReconciliation(manualRecoveryTrade.id, {
++      ...manualEvidence, exitCommissionAsset: 'BNB',
++    }),
++    /every manual financial component asset must match/i
++  );
++  const manuallyRecovered = await recordManualTradeReconciliation(
++    manualRecoveryTrade.id, manualEvidence
++  );
++  assert.equal(manuallyRecovered.status, 'CLOSED');
++  assert.equal(manuallyRecovered.executionStatus, 'CLOSED');
++  assert.equal(manuallyRecovered.financialsVerified, true);
++  assert.equal(manuallyRecovered.netPnl, 1.66);
++  assert.ok(manuallyRecovered.manualReconciliation?.evidenceReferences.length === 2);
++  assert.equal(
++    getLearningSamples(20).some((sample) => sample.tradeId === manualRecoveryTrade.id),
++    false
++  );
++  assert.notEqual(getActiveTradeRecord()?.id, manualRecoveryTrade.id);
++  assert.ok(getSymbolCooldown('BTCUSDT') !== null);
++  if (previousManualRecoveryToken === undefined) {
++    delete process.env.TURBOSCALP_MANUAL_RECOVERY_TOKEN;
++  } else {
++    process.env.TURBOSCALP_MANUAL_RECOVERY_TOKEN = previousManualRecoveryToken;
++  }
++  await assert.rejects(
++    () => recordManualTradeReconciliation(manualRecoveryTrade.id, manualEvidence),
++    /only for an unresolved recovery trade/i
++  );
+ 
+   // Telegram gracefully no-ops when token/chatId are unset
+   const tgOk = await notifyTelegramEvent('POSITION_CLOSED', 'Test message');
+   assert.equal(tgOk, false);
+ });
+ 
+ test.after(async () => {
+   await Promise.all([
+     fs.rm(tempJournal, { force: true }).catch(() => {}),
+     fs.rm(tempGeminiQuota, { force: true }).catch(() => {}),
+   ]);
+ });
+diff --git a/server/agent/agentStorage.ts b/server/agent/agentStorage.ts
+index 0c8c9c1..1adb390 100644
+--- a/server/agent/agentStorage.ts
++++ b/server/agent/agentStorage.ts
+@@ -1,46 +1,47 @@
+ // server/agent/agentStorage.ts
+ // Persistent atomic trade journal, configuration, daily loss state,
+ // cooldown tracking, critical error log, walk-forward samples,
+ // and non-blocking Telegram notifications.
+ // Never persists Binance API secrets or Gemini keys.
+ 
++import { timingSafeEqual } from 'node:crypto';
+ import fs from 'node:fs/promises';
+ import path from 'node:path';
+ import axios from 'axios';
+ 
+ export type AgentName =
+   | 'discovery'
+   | 'quant'
+   | 'aiAnalyst'
+   | 'riskManager'
+   | 'execution'
+   | 'monitor';
+ 
+ export type AgentHealthState =
+   | 'IDLE'
+   | 'STANDBY'
+   | 'ACTIVE'
+   | 'FALLBACK_ACTIVE'
+   | 'PAUSED'
+   | 'OVERLOADED'
+   | 'RECOVERING'
+   | 'DEGRADED'
+   | 'QUOTA_EXHAUSTED'
+   | 'ERROR';
+ 
+ export interface AgentUnitStatus {
+   id: AgentName;
+   label: string;
+   role: string;
+   status: AgentHealthState;
+   lastRunAt: number | null;
+   detail: string;
+ }
+ 
+ export type TradingPolicyMode = 'AI_REQUIRED' | 'QUANT_ONLY_PAPER';
+ 
+ export interface AgentEngineConfig {
+   environment: 'USD_M_FUTURES_DEMO';
+   minSignalScore: number;
+   riskPerTradePct: number;
+   maxLeverage: number;
+@@ -72,119 +73,191 @@ export const DEFAULT_AGENT_CONFIG: AgentEngineConfig = Object.freeze({
+ 
+ export interface SignalLearningSnapshot {
+   quantDirection: 'BUY' | 'SELL' | 'HOLD';
+   heuristicScore: number;
+   trendStrength: number;
+   rsi14: number;
+   ema9: number;
+   ema21: number;
+   ema50: number;
+   atr14: number;
+   volatilityPct: number;
+   volumeRatio: number;
+   breakout: 'BULLISH_BREAKOUT' | 'BEARISH_BREAKOUT' | 'NONE';
+   mtfAligned: boolean;
+   marketRegime: 'TRENDING' | 'SIDEWAYS' | 'VOLATILE' | 'CONFLICTED' | 'UNKNOWN';
+   aiDirection: 'BUY' | 'SELL' | 'HOLD' | 'UNAVAILABLE';
+   aiSentiment: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+   aiConfidence: number; // 0.0 - 1.0
+   aiRiskFlags: string[];
+   stopDistancePct: number;
+ }
+ 
+ export type ExecutionLifecycleStatus =
+   | 'SUBMITTING'
+   | 'FILLED_PROTECTED'
+   | 'PARTIAL_PROTECTED'
+   | 'ROLLBACK_CLOSED'
+   | 'UNCERTAIN_RECOVERY_NEEDED'
+   | 'CLOSED';
+ 
+ export interface AgentTradeRecord {
+   id: string;
+   symbol: string;
+   side: 'BUY' | 'SELL';
+   positionMode: 'ONE_WAY' | 'HEDGE';
+   positionSide: 'BOTH' | 'LONG' | 'SHORT';
+   status: 'OPEN' | 'CLOSED' | 'EMERGENCY_CLOSED';
+   executionStatus: ExecutionLifecycleStatus;
+   requestedQuantity: string;
+   executedQuantity: string;
++  /** Immutable original quantity filled by the entry MARKET order. */
++  entryExecutedQuantity?: string;
++  /** Latest live exchange position quantity; updated by monitoring only. */
++  remainingPositionQuantity?: string;
+   leverage: number;
+   notionalUsd: number;
+   riskUsd: number;
+   entryPrice: number;
+   exitPrice: number | null;
+   markPrice: number;
+   stopPrice: number;
+   takeProfitPrice: number;
+   entryOrderId: number | string | null;
+   entryClientOrderId: string;
+   stopAlgoId: number | string | null;
+   stopClientAlgoId: string;
+   targetAlgoId: number | string | null;
+   targetClientAlgoId: string;
+   emergencyOrderId: number | string | null;
+-  stopStatus: 'ARMED' | 'PENDING' | 'FAILED' | 'TRIGGERED' | 'CANCELLED';
+-  takeProfitStatus: 'ARMED' | 'PENDING' | 'FAILED' | 'TRIGGERED' | 'CANCELLED';
++  /** Actual normal order IDs created when one or both protective algos trigger. */
++  exitOrderIds?: string[];
++  /** Deterministic client ID allows recovery after an ambiguous emergency-order response. */
++  emergencyClientOrderId?: string | null;
++  /** Quote/margin asset used for the journal's PnL and commission amounts. */
++  settlementAsset?: string;
++  stopStatus: 'ARMED' | 'PENDING' | 'FAILED' | 'TRIGGERED' | 'CANCELLED' | 'EXPIRED' | 'REJECTED';
++  takeProfitStatus: 'ARMED' | 'PENDING' | 'FAILED' | 'TRIGGERED' | 'CANCELLED' | 'EXPIRED' | 'REJECTED';
++  /** Exact latest Binance Algo state observed during flat-position reconciliation. */
++  stopAlgoExchangeStatus?: string;
++  takeProfitAlgoExchangeStatus?: string;
+   unrealizedPnl: number;
+   realizedPnl: number | null;
+   tradingFees: number;
+   fundingFees: number;
+   commission: number;
+   netPnl: number | null;
+   openedAt: number;
+   closedAt: number | null;
+   closeReason: string | null;
++  /** True only when exchange financial history has been validated; absent legacy values are unverified. */
++  financialsVerified?: boolean;
++  /** Manual recovery evidence is auditable and is deliberately excluded from strategy learning. */
++  manualReconciliation?: ManualTradeReconciliationAudit;
+   signalSnapshot: SignalLearningSnapshot;
+ }
+ 
++export interface ManualTradeReconciliationAudit {
++  reviewedBy: string;
++  reviewedAt: number;
++  evidenceReferences: string[];
++  entryOrderId: string;
++  closingOrderIds: string[];
++  entryFillCount: number;
++  closingFillCount: number;
++  entryQuantity: number;
++  closingQuantity: number;
++  entryCommission: number;
++  entryCommissionAsset: string;
++  exitCommission: number;
++  exitCommissionAsset: string;
++  realizedPnl: number;
++  realizedPnlAsset: string;
++  fundingFees: number;
++  fundingAsset: string;
++  exitPrice: number;
++  settlementAsset: string;
++  reviewNote: string;
++}
++
++export interface ManualTradeReconciliationEvidence {
++  confirmation: string;
++  authorizationToken: string;
++  reviewedBy: string;
++  evidenceReferences: string[];
++  entryOrderId: string;
++  closingOrderIds: string[];
++  entryFillCount: number;
++  closingFillCount: number;
++  entryQuantity: number;
++  closingQuantity: number;
++  entryCommission: number;
++  entryCommissionAsset: string;
++  exitCommission: number;
++  exitCommissionAsset: string;
++  realizedPnl: number;
++  realizedPnlAsset: string;
++  fundingFees: number;
++  fundingAsset: string;
++  exitPrice: number;
++  settlementAsset: string;
++  exchangePositionFlat: boolean;
++  protectiveOrdersTerminal: boolean;
++  entryFillsVerified: boolean;
++  closingFillsVerified: boolean;
++  fundingAttributionVerified: boolean;
++  noUnmatchedOrders: boolean;
++  reviewNote: string;
++}
++
+ export interface LearningSample {
+   id: string;
+   tradeId: string;
+   symbol: string;
+   side: 'BUY' | 'SELL';
+   outcome: 'WIN' | 'LOSS' | 'FLAT';
+   netPnl: number;
+   returnPct: number;
+   holdingMs: number;
+   recordedAt: number;
++  /** Only true samples may be used by Qwen or walk-forward learning. */
++  financialsVerified?: boolean;
+   features: SignalLearningSnapshot;
+ }
+ 
+ export interface AgentLogEntry {
+   id: string;
+   at: number;
+   agent:
+     | 'SYSTEM'
+     | 'AGENT_1_DISCOVERY'
+     | 'AGENT_2_QUANT'
+     | 'AGENT_3_GEMINI'
+     | 'AGENT_4_RISK'
+     | 'AGENT_5_EXECUTION'
+     | 'AGENT_6_MONITOR';
+   level: 'INFO' | 'WARN' | 'ERROR' | 'CRITICAL' | 'TRADE';
+   message: string;
+   symbol?: string;
+ }
+ 
+ export interface AgentCriticalError {
+   id: string;
+   at: number;
+   symbol?: string;
+   stage: string;
+   message: string;
+   resolved: boolean;
+ }
+ 
+ export interface DailyEquityState {
+   dateUtc: string;
+   startingEquity: number;
+   peakEquity: number;
+ }
+ 
+ export interface PersistedAgentJournal {
+   version: number;
+   config: AgentEngineConfig;
+   dailyEquity: DailyEquityState;
+   lastTradeAt: number | null;
+   lastProcessedCandles: Record<string, number>;
+@@ -513,297 +586,596 @@ export function getDailyEquityState(): DailyEquityState {
+   if (store.dailyEquity.dateUtc !== today) {
+     return { dateUtc: today, startingEquity: 0, peakEquity: 0 };
+   }
+   return { ...store.dailyEquity };
+ }
+ 
+ export function getSymbolCooldown(symbol: string): number | null {
+   const until = store.cooldowns[symbol];
+   if (!until) return null;
+   if (Date.now() >= until) {
+     delete store.cooldowns[symbol];
+     return null;
+   }
+   return until;
+ }
+ 
+ export async function startSymbolCooldown(
+   symbol: string,
+   minutes = store.config.cooldownMinutes
+ ): Promise<number> {
+   await ensureAgentStorageLoaded();
+   const until = Date.now() + Math.max(1, minutes) * 60_000;
+   store.cooldowns[symbol] = until;
+   await persistAgentStorage();
+   return until;
+ }
+ 
+ export function getLastProcessedCandle(symbol: string): number | null {
+   return store.lastProcessedCandles[symbol] ?? null;
+ }
+ 
+ export function setLastProcessedCandle(symbol: string, closeTimeMs: number): void {
+   store.lastProcessedCandles[symbol] = closeTimeMs;
+ }
+ 
+ export function hasClientOrderId(clientOrderId: string): boolean {
+   return store.trades.some(
+     (t) =>
+       t.entryClientOrderId === clientOrderId ||
+       t.stopClientAlgoId === clientOrderId ||
+-      t.targetClientAlgoId === clientOrderId
++      t.targetClientAlgoId === clientOrderId ||
++      t.emergencyClientOrderId === clientOrderId
+   );
+ }
+ 
+ export function getLastTradeAt(): number | null {
+   return store.lastTradeAt;
+ }
+ 
+ export async function recordTradeOpened(trade: AgentTradeRecord): Promise<void> {
+   await ensureAgentStorageLoaded();
++  // A retry for the same execution must not create a second journal row.
++  if (store.trades.some((existing) => existing.id === trade.id)) return;
+   store.lastTradeAt = trade.openedAt;
+   store.trades.push(trade);
+   if (store.trades.length > MAX_TRADES) {
+     store.trades = store.trades.slice(-MAX_TRADES);
+   }
+   await persistAgentStorage();
+ }
+ 
+ export function getActiveTradeRecord(): AgentTradeRecord | null {
+-  const open = store.trades.filter((t) => t.status === 'OPEN');
+-  return open.length > 0 ? open[open.length - 1] : null;
++  // Uncertain emergency closures remain recoverable until exchange state is checked.
++  const recoverable = store.trades.filter(
++    (t) => t.status === 'OPEN' || t.executionStatus === 'UNCERTAIN_RECOVERY_NEEDED'
++  );
++  return recoverable.length > 0 ? recoverable[recoverable.length - 1] : null;
+ }
+ 
+ export function getRecentTrades(limit = 50): AgentTradeRecord[] {
+   return store.trades
+     .slice()
+     .sort((a, b) => b.openedAt - a.openedAt)
+     .slice(0, limit);
+ }
+ 
+ export function getRecentLogs(limit = 150): AgentLogEntry[] {
+   return store.logs
+     .slice()
+     .sort((a, b) => b.at - a.at)
+     .slice(0, limit);
+ }
+ 
++function isEligibleLearningSample(sample: LearningSample): boolean {
++  if (!sample || sample.financialsVerified !== true) return false;
++  if (typeof sample.tradeId !== 'string' || !sample.tradeId.trim()) return false;
++  if (typeof sample.symbol !== 'string' || !sample.symbol.trim()) return false;
++  if (sample.side !== 'BUY' && sample.side !== 'SELL') return false;
++  if (!Number.isFinite(sample.netPnl) || !Number.isFinite(sample.returnPct)) return false;
++  if (!Number.isFinite(sample.holdingMs) || sample.holdingMs < 0) return false;
++  if (!Number.isFinite(sample.recordedAt) || sample.recordedAt <= 0) return false;
++  if (!sample.features || typeof sample.features !== 'object') return false;
++
++  // A sample is usable only when it agrees with its finalized, verified journal row.
++  const trade = store.trades.find((item) => item.id === sample.tradeId);
++  if (
++    !trade ||
++    trade.status !== 'CLOSED' ||
++    trade.executionStatus !== 'CLOSED' ||
++    trade.financialsVerified !== true ||
++    trade.closedAt === null ||
++    trade.symbol !== sample.symbol ||
++    trade.side !== sample.side ||
++    !Number.isFinite(trade.netPnl) ||
++    Math.abs((trade.netPnl as number) - sample.netPnl) > 1e-8 ||
++    trade.emergencyOrderId !== null ||
++    Boolean(trade.emergencyClientOrderId) ||
++    Boolean(trade.manualReconciliation) ||
++    /ROLLBACK|CRITICAL_OPEN_EXPOSURE/i.test(trade.closeReason ?? '')
++  ) return false;
++
++  const expectedOutcome: LearningSample['outcome'] =
++    sample.netPnl > 1e-6 ? 'WIN' : sample.netPnl < -1e-6 ? 'LOSS' : 'FLAT';
++  return sample.outcome === expectedOutcome;
++}
++
+ export function getLearningSamples(limit = 200): LearningSample[] {
+-  return store.learningSamples.slice(-limit);
++  // Keep the latest verified sample per trade; legacy samples without the
++  // explicit marker remain in the journal but are never used for learning.
++  const unique = new Map<string, LearningSample>();
++  for (const sample of store.learningSamples) {
++    if (isEligibleLearningSample(sample)) unique.set(sample.tradeId, sample);
++  }
++  const ordered = Array.from(unique.values()).sort(
++    (a, b) => a.recordedAt - b.recordedAt
++  );
++  const safeLimit = Math.max(0, Math.trunc(Number.isFinite(limit) ? limit : 200));
++  return safeLimit === 0 ? [] : ordered.slice(-safeLimit);
+ }
+ 
+ export async function updateOpenTradeMetrics(
+   tradeId: string,
+   updates: Partial<
+     Pick<
+       AgentTradeRecord,
+       | 'markPrice'
+       | 'unrealizedPnl'
+       | 'executedQuantity'
+       | 'entryPrice'
+       | 'stopAlgoId'
+       | 'targetAlgoId'
+       | 'stopStatus'
+       | 'takeProfitStatus'
++      | 'stopAlgoExchangeStatus'
++      | 'takeProfitAlgoExchangeStatus'
+       | 'executionStatus'
+       | 'fundingFees'
++      | 'exitOrderIds'
++      | 'emergencyClientOrderId'
++      | 'settlementAsset'
++      | 'remainingPositionQuantity'
+     >
+   >
+ ): Promise<void> {
+   await ensureAgentStorageLoaded();
+   const trade = store.trades.find((t) => t.id === tradeId);
+   if (!trade) return;
+   Object.assign(trade, updates);
+   await persistAgentStorage();
+ }
+ 
++/**
++ * Explicit operator-only recovery path for trades whose Binance history has aged out
++ * or cannot be uniquely joined automatically. This is NOT an HTTP endpoint.
++ * Any future caller must enforce authenticated operator authorization, origin/CSRF
++ * validation, and an immutable audit trail before invoking this function.
++ * It requires separate evidence references and explicit confirmation of every
++ * reconciliation dimension; it never creates a Qwen learning sample.
++ */
++export async function recordManualTradeReconciliation(
++  tradeId: string,
++  evidence: ManualTradeReconciliationEvidence
++): Promise<AgentTradeRecord> {
++  await ensureAgentStorageLoaded();
++  const trade = store.trades.find((item) => item.id === tradeId);
++  if (!trade) throw new Error('Manual recovery trade was not found in the journal');
++  if (trade.status === 'CLOSED' || trade.executionStatus !== 'UNCERTAIN_RECOVERY_NEEDED') {
++    throw new Error('Manual reconciliation is allowed only for an unresolved recovery trade');
++  }
++  if (trade.manualReconciliation) throw new Error('Manual reconciliation evidence is already recorded');
++
++  // This primitive is disabled unless a separate, high-entropy local operator token is configured.
++  // Do not expose it through HTTP/UI without authenticated-user authorization, origin/CSRF checks,
++  // and a separately protected immutable audit trail. The token is never persisted in the journal.
++  const configuredToken = process.env.TURBOSCALP_MANUAL_RECOVERY_TOKEN || '';
++  const suppliedToken = typeof evidence?.authorizationToken === 'string' ? evidence.authorizationToken : '';
++  const configuredBytes = Buffer.from(configuredToken, 'utf8');
++  const suppliedBytes = Buffer.from(suppliedToken, 'utf8');
++  if (
++    configuredBytes.length < 32 ||
++    suppliedBytes.length !== configuredBytes.length ||
++    !timingSafeEqual(configuredBytes, suppliedBytes)
++  ) {
++    throw new Error('Manual recovery authorization token is missing, invalid, or not configured (minimum 32 characters)');
++  }
++  if (evidence?.confirmation !== 'MANUAL_BINANCE_RECONCILIATION_CONFIRMED') {
++    throw new Error('Explicit manual reconciliation confirmation phrase is required');
++  }
++  if (
++    evidence.exchangePositionFlat !== true ||
++    evidence.protectiveOrdersTerminal !== true ||
++    evidence.entryFillsVerified !== true ||
++    evidence.closingFillsVerified !== true ||
++    evidence.fundingAttributionVerified !== true ||
++    evidence.noUnmatchedOrders !== true
++  ) {
++    throw new Error('All manual evidence confirmations must be true before recovery can be finalized');
++  }
++
++  const reviewedBy = typeof evidence.reviewedBy === 'string' ? evidence.reviewedBy.trim() : '';
++  const reviewNote = typeof evidence.reviewNote === 'string' ? evidence.reviewNote.trim() : '';
++  if (reviewedBy.length < 3 || reviewedBy.length > 80) {
++    throw new Error('Manual reviewer identifier must contain 3 to 80 characters');
++  }
++  if (reviewNote.length < 30 || reviewNote.length > 1000) {
++    throw new Error('Manual review note must contain 30 to 1000 characters');
++  }
++  if (
++    !Array.isArray(evidence.evidenceReferences) ||
++    evidence.evidenceReferences.length < 2 ||
++    evidence.evidenceReferences.length > 20
++  ) {
++    throw new Error('At least two distinct Binance evidence references are required');
++  }
++  const evidenceReferences = evidence.evidenceReferences.map((ref) =>
++    typeof ref === 'string' ? ref.trim() : ''
++  );
++  if (
++    evidenceReferences.some((ref) => ref.length < 3 || ref.length > 512 ||
++      /(?:api[_ -]?key|secret|signature|authorization|bearer|token)/i.test(ref)) ||
++    new Set(evidenceReferences).size !== evidenceReferences.length
++  ) {
++    throw new Error('Evidence references are invalid, duplicated, or appear to contain credentials');
++  }
++
++  const normalizeId = (value: unknown): string | null => {
++    if (typeof value !== 'string' && typeof value !== 'number') return null;
++    const raw = String(value).trim();
++    if (!/^\d+$/.test(raw)) return null;
++    const normalized = raw.replace(/^0+(?=\d)/, '');
++    return /^0+$/.test(normalized) ? null : normalized;
++  };
++  const journalEntryId = normalizeId(trade.entryOrderId);
++  const suppliedEntryId = normalizeId(evidence.entryOrderId);
++  if (!journalEntryId || suppliedEntryId !== journalEntryId) {
++    throw new Error('Manual evidence entry order ID does not match the journal');
++  }
++  if (!Array.isArray(evidence.closingOrderIds) || evidence.closingOrderIds.length === 0 || evidence.closingOrderIds.length > 20) {
++    throw new Error('At least one exact closing order ID is required');
++  }
++  const closingOrderIds = evidence.closingOrderIds.map(normalizeId);
++  if (
++    closingOrderIds.some((id) => !id || id === journalEntryId) ||
++    new Set(closingOrderIds).size !== closingOrderIds.length
++  ) {
++    throw new Error('Manual closing order IDs are invalid, duplicated, or include the entry order');
++  }
++
++  const entryQuantity = Number(evidence.entryQuantity);
++  const journalEntryQty = Number(trade.entryExecutedQuantity);
++  // Legacy records may lack the immutable field. In manual recovery only,
++  // the separately reviewed entry-export quantity is the attested baseline;
++  // closing quantity must independently match it below.
++  const expectedQty = Number.isFinite(journalEntryQty) && journalEntryQty > 0
++    ? journalEntryQty
++    : entryQuantity;
++  const closingQuantity = Number(evidence.closingQuantity);
++  const numericFields = [
++    expectedQty, entryQuantity, closingQuantity,
++    evidence.entryCommission, evidence.exitCommission,
++    evidence.realizedPnl, evidence.fundingFees, evidence.exitPrice,
++  ];
++  if (!numericFields.every(Number.isFinite) || expectedQty <= 0 || entryQuantity <= 0 || closingQuantity <= 0 ||
++      evidence.entryCommission < 0 || evidence.exitCommission < 0 || evidence.exitPrice <= 0) {
++    throw new Error('Manual financial or quantity evidence contains invalid values');
++  }
++  const quantityTolerance = Math.max(1e-10, expectedQty * 1e-8);
++  if (Math.abs(entryQuantity - expectedQty) > quantityTolerance ||
++      Math.abs(closingQuantity - expectedQty) > quantityTolerance) {
++    throw new Error('Manual entry/closing quantity does not match the tracked executed quantity');
++  }
++  if (
++    !Number.isInteger(evidence.entryFillCount) || evidence.entryFillCount < 1 || evidence.entryFillCount > 1000 ||
++    !Number.isInteger(evidence.closingFillCount) || evidence.closingFillCount < 1 || evidence.closingFillCount > 1000
++  ) {
++    throw new Error('Manual entry/closing fill counts are invalid');
++  }
++  const settlementAsset = typeof evidence.settlementAsset === 'string' ? evidence.settlementAsset.trim().toUpperCase() : '';
++  if (!settlementAsset || settlementAsset !== String(trade.settlementAsset || '').trim().toUpperCase()) {
++    throw new Error('Manual settlement asset does not match the journal');
++  }
++  const financialAssets = [
++    evidence.entryCommissionAsset,
++    evidence.exitCommissionAsset,
++    evidence.realizedPnlAsset,
++    evidence.fundingAsset,
++  ].map((asset) => typeof asset === 'string' ? asset.trim().toUpperCase() : '');
++  if (financialAssets.some((asset) => !asset || asset !== settlementAsset)) {
++    throw new Error('Every manual financial component asset must match the journal settlement asset');
++  }
++
++  const entryCommission = evidence.entryCommission;
++  const exitCommission = evidence.exitCommission;
++  const totalFees = entryCommission + exitCommission;
++  const netPnl = Number((evidence.realizedPnl - totalFees + evidence.fundingFees).toFixed(8));
++  if (!Number.isFinite(totalFees) || !Number.isFinite(netPnl)) {
++    throw new Error('Manual financial totals are not finite');
++  }
++
++  const reviewedAt = Date.now();
++  trade.manualReconciliation = {
++    reviewedBy,
++    reviewedAt,
++    evidenceReferences,
++    entryOrderId: journalEntryId,
++    closingOrderIds: closingOrderIds as string[],
++    entryFillCount: evidence.entryFillCount,
++    closingFillCount: evidence.closingFillCount,
++    entryQuantity,
++    closingQuantity,
++    entryCommission,
++    entryCommissionAsset: financialAssets[0],
++    exitCommission,
++    exitCommissionAsset: financialAssets[1],
++    realizedPnl: evidence.realizedPnl,
++    realizedPnlAsset: financialAssets[2],
++    fundingFees: evidence.fundingFees,
++    fundingAsset: financialAssets[3],
++    exitPrice: evidence.exitPrice,
++    settlementAsset,
++    reviewNote,
++  };
++  trade.exitOrderIds = closingOrderIds as string[];
++  if (!trade.entryExecutedQuantity) trade.entryExecutedQuantity = String(entryQuantity);
++  trade.settlementAsset = settlementAsset;
++  trade.status = 'CLOSED';
++  trade.executionStatus = 'CLOSED';
++  trade.financialsVerified = true;
++  trade.exitPrice = evidence.exitPrice;
++  trade.realizedPnl = evidence.realizedPnl;
++  trade.tradingFees = totalFees;
++  trade.commission = totalFees;
++  trade.fundingFees = evidence.fundingFees;
++  trade.netPnl = netPnl;
++  trade.unrealizedPnl = 0;
++  trade.closedAt = reviewedAt;
++  trade.closeReason = 'MANUAL_EVIDENCE_RECONCILIATION';
++
++  // Manual entries are accounting records only; remove any old sample and never train on them.
++  store.learningSamples = store.learningSamples.filter((sample) => sample.tradeId !== tradeId);
++  await persistAgentStorage();
++  await startSymbolCooldown(trade.symbol);
++  return trade;
++}
++
+ export async function recordTradeClosed(
+   tradeId: string,
+   params: {
+     status: 'CLOSED' | 'EMERGENCY_CLOSED';
+     exitPrice: number | null;
+     realizedPnl: number;
+     tradingFees: number;
+     fundingFees?: number;
+     closeReason: string;
+     executionStatus?: ExecutionLifecycleStatus;
++    financialsVerified?: boolean;
+   }
+ ): Promise<AgentTradeRecord | null> {
+   await ensureAgentStorageLoaded();
+   const trade = store.trades.find((t) => t.id === tradeId);
+   if (!trade) return null;
+ 
++  // Finalized records cannot be closed twice. An uncertain rollback stays retryable.
++  if (trade.closedAt !== null && trade.executionStatus !== 'UNCERTAIN_RECOVERY_NEEDED') {
++    return trade;
++  }
++
++  const executionStatus = params.executionStatus ?? 'CLOSED';
+   const tradingFees = Math.abs(params.tradingFees);
+   const fundingFees = params.fundingFees ?? trade.fundingFees ?? 0;
+-  const totalCommission = tradingFees;
+-  const netPnl = params.realizedPnl - tradingFees + fundingFees;
++  const financiallyVerified =
++    params.financialsVerified === true &&
++    params.status === 'CLOSED' &&
++    executionStatus === 'CLOSED' &&
++    Number.isFinite(params.realizedPnl) &&
++    Number.isFinite(params.tradingFees) &&
++    Number.isFinite(params.fundingFees) &&
++    Number.isFinite(tradingFees) &&
++    Number.isFinite(fundingFees) &&
++    typeof trade.settlementAsset === 'string' &&
++    trade.settlementAsset.trim().length > 0 &&
++    typeof params.exitPrice === 'number' &&
++    Number.isFinite(params.exitPrice) &&
++    params.exitPrice > 0 &&
++    Number.isFinite(trade.notionalUsd) &&
++    trade.notionalUsd > 0;
++  const wasEmergency =
++    trade.status === 'EMERGENCY_CLOSED' ||
++    trade.executionStatus === 'ROLLBACK_CLOSED' ||
++    /ROLLBACK|CRITICAL_OPEN_EXPOSURE/i.test(trade.closeReason ?? '');
+   const closedAt = Date.now();
+ 
+   trade.status = params.status;
+-  trade.executionStatus = params.executionStatus ?? 'CLOSED';
++  trade.executionStatus = executionStatus;
+   trade.exitPrice = params.exitPrice;
+-  trade.realizedPnl = params.realizedPnl;
+-  trade.tradingFees = tradingFees;
+-  trade.fundingFees = fundingFees;
+-  trade.commission = totalCommission;
+-  trade.netPnl = netPnl;
++  trade.financialsVerified = financiallyVerified;
+   trade.unrealizedPnl = 0;
+   trade.closedAt = closedAt;
+   trade.closeReason = params.closeReason;
+ 
+-  const outcome: LearningSample['outcome'] =
+-    netPnl > 1e-6 ? 'WIN' : netPnl < -1e-6 ? 'LOSS' : 'FLAT';
+-  const returnPct =
+-    trade.notionalUsd > 0 ? (netPnl / trade.notionalUsd) * 100 : 0;
+-
+-  store.learningSamples.push({
+-    id: `sample-${trade.id}`,
+-    tradeId: trade.id,
+-    symbol: trade.symbol,
+-    side: trade.side,
+-    outcome,
+-    netPnl,
+-    returnPct,
+-    holdingMs: Math.max(0, closedAt - trade.openedAt),
+-    recordedAt: closedAt,
+-    features: trade.signalSnapshot,
+-  });
++  if (financiallyVerified) {
++    trade.realizedPnl = params.realizedPnl;
++    trade.tradingFees = tradingFees;
++    trade.fundingFees = fundingFees;
++    trade.commission = tradingFees;
++    trade.netPnl = Number((params.realizedPnl - tradingFees + fundingFees).toFixed(8));
++  } else {
++    // Zero values supplied by rollback/fallback code are placeholders, not PnL.
++    trade.realizedPnl = null;
++    trade.netPnl = null;
++  }
++
++  // Emergency rollback trades are retained for audit/recovery, never used as
++  // strategy-learning examples, even when their final exchange PnL is recovered.
++  if (financiallyVerified && !wasEmergency) {
++    const netPnl = trade.netPnl as number;
++    const outcome: LearningSample['outcome'] =
++      netPnl > 1e-6 ? 'WIN' : netPnl < -1e-6 ? 'LOSS' : 'FLAT';
++    const returnPct = (netPnl / trade.notionalUsd) * 100;
++    const sample: LearningSample = {
++      id: `sample-${trade.id}`,
++      tradeId: trade.id,
++      symbol: trade.symbol,
++      side: trade.side,
++      outcome,
++      netPnl,
++      returnPct,
++      holdingMs: Math.max(0, closedAt - trade.openedAt),
++      recordedAt: closedAt,
++      financialsVerified: true,
++      features: trade.signalSnapshot,
++    };
++    const existingIndex = store.learningSamples.findIndex(
++      (item) => item.tradeId === trade.id || item.id === sample.id
++    );
++    if (existingIndex >= 0) store.learningSamples[existingIndex] = sample;
++    else store.learningSamples.push(sample);
++  }
+ 
+   if (store.learningSamples.length > MAX_SAMPLES) {
+     store.learningSamples = store.learningSamples.slice(-MAX_SAMPLES);
+   }
+ 
+   await persistAgentStorage();
+   return trade;
+ }
+ 
+ export function getTodayRealizedPnl(): number {
+   const today = utcDateKey();
+   return store.trades
+     .filter(
+       (t) =>
+         t.status !== 'OPEN' &&
++        t.financialsVerified === true &&
+         t.closedAt &&
+         utcDateKey(t.closedAt) === today &&
+         t.netPnl !== null
+     )
+     .reduce((sum, t) => sum + (t.netPnl ?? 0), 0);
+ }
+ 
+ export function buildWalkForwardReport(
+   samples: LearningSample[]
+ ): WalkForwardReport {
+   const ordered = samples
+     .slice()
+     .sort((a, b) => a.recordedAt - b.recordedAt);
+ 
+   if (ordered.length < MIN_WALK_FORWARD_SAMPLES) {
+     return {
+       status: 'INSUFFICIENT_SAMPLES',
+       minimumSamplesRequired: MIN_WALK_FORWARD_SAMPLES,
+       availableSamples: ordered.length,
+       retrainPolicy: 'PERIODIC_OFFLINE_ONLY',
+       dynamicRiskMutation: false,
+       folds: [],
+       summaryNote: `Collected ${ordered.length}/${MIN_WALK_FORWARD_SAMPLES} closed trade samples required for chronological walk-forward folds. Live risk limits remain locked.`,
+     };
+   }
+ 
+   const folds: WalkForwardFold[] = [];
+   const foldCount = Math.min(3, Math.floor(ordered.length / 3));
+   const testSize = Math.max(2, Math.floor(ordered.length / (foldCount + 1)));
+ 
+   for (let i = 0; i < foldCount; i++) {
+     const trainEnd = ordered.length - (foldCount - i) * testSize;
+     const testEnd = trainEnd + testSize;
+     if (trainEnd < 2) continue;
+ 
+     const trainSlice = ordered.slice(0, trainEnd);
+     const testSlice = ordered.slice(trainEnd, testEnd);
+     if (testSlice.length === 0) continue;
+ 
+     const trainWins = trainSlice.filter((s) => s.outcome === 'WIN').length;
+     const testWins = testSlice.filter((s) => s.outcome === 'WIN').length;
+     const testGrossWin = testSlice
+       .filter((s) => s.netPnl > 0)
+       .reduce((acc, s) => acc + s.netPnl, 0);
+     const testGrossLoss = Math.abs(
+       testSlice
+         .filter((s) => s.netPnl < 0)
+         .reduce((acc, s) => acc + s.netPnl, 0)
+     );
+     const testNetPnl = testSlice.reduce((acc, s) => acc + s.netPnl, 0);
+ 
+     folds.push({
+       fold: folds.length + 1,
+       trainCount: trainSlice.length,
+       testCount: testSlice.length,
+       trainWinRate: Number(((trainWins / trainSlice.length) * 100).toFixed(1)),
+       testWinRate: Number(((testWins / testSlice.length) * 100).toFixed(1)),
+       testNetPnl: Number(testNetPnl.toFixed(4)),
+       testProfitFactor:
+         testGrossLoss > 0
+           ? Number((testGrossWin / testGrossLoss).toFixed(2))
+           : testGrossWin > 0
+             ? 99
+             : null,
+     });
+   }
+ 
+   return {
+     status: 'READY',
+     minimumSamplesRequired: MIN_WALK_FORWARD_SAMPLES,
+     availableSamples: ordered.length,
+     retrainPolicy: 'PERIODIC_OFFLINE_ONLY',
+     dynamicRiskMutation: false,
+     folds,
+     summaryNote: `Prepared ${folds.length} chronological walk-forward fold(s) across ${ordered.length} closed trades for periodic evaluation. Live risk limits cannot be auto-escalated.`,
+   };
+ }
+ 
+ export function getPerformanceSummary(currentEquity = 0): PerformanceSummary {
+   const closed = store.trades
+-    .filter((t) => t.status !== 'OPEN' && t.netPnl !== null)
++    .filter(
++      (t) =>
++        t.status !== 'OPEN' &&
++        t.financialsVerified === true &&
++        t.netPnl !== null
++    )
+     .slice()
+     .sort((a, b) => (a.closedAt ?? a.openedAt) - (b.closedAt ?? b.openedAt));
+ 
+-  const openTrades = store.trades.filter((t) => t.status === 'OPEN').length;
++  const openTrades = store.trades.filter(
++    (t) => t.status === 'OPEN' || t.executionStatus === 'UNCERTAIN_RECOVERY_NEEDED'
++  ).length;
+   const wins = closed.filter((t) => (t.netPnl ?? 0) > 0).length;
+   const losses = closed.filter((t) => (t.netPnl ?? 0) < 0).length;
+   const grossProfit = closed
+     .filter((t) => (t.netPnl ?? 0) > 0)
+     .reduce((sum, t) => sum + (t.netPnl ?? 0), 0);
+   const grossLoss = Math.abs(
+     closed
+       .filter((t) => (t.netPnl ?? 0) < 0)
+       .reduce((sum, t) => sum + (t.netPnl ?? 0), 0)
+   );
+   const totalRealizedPnl = closed.reduce(
+     (sum, t) => sum + (t.realizedPnl ?? 0),
+     0
+   );
+   const totalTradingFees = closed.reduce(
+     (sum, t) => sum + (t.tradingFees ?? t.commission ?? 0),
+     0
+   );
+   const totalFundingFees = closed.reduce(
+     (sum, t) => sum + (t.fundingFees ?? 0),
+     0
+   );
+   const netRealizedPnl = closed.reduce((sum, t) => sum + (t.netPnl ?? 0), 0);
+ 
+   let cumulative = 0;
+   let peak = 0;
+   let maxDrawdownUsd = 0;
+   const equityCurve: PerformanceSummary['equityCurve'] = [];
+ 
+   for (const t of closed) {
+     cumulative += t.netPnl ?? 0;
+     if (cumulative > peak) peak = cumulative;
+     const dd = peak - cumulative;
+     if (dd > maxDrawdownUsd) maxDrawdownUsd = dd;
+     equityCurve.push({
+       time: t.closedAt ?? t.openedAt,
+       cumulativePnl: Number(cumulative.toFixed(4)),
+       drawdownUsd: Number(dd.toFixed(4)),
+     });
+   }
+@@ -821,83 +1193,83 @@ export function getPerformanceSummary(currentEquity = 0): PerformanceSummary {
+           ((daily.startingEquity - currentEquity) / daily.startingEquity) * 100
+         )
+       : 0;
+ 
+   return {
+     totalTrades: store.trades.length,
+     openTrades,
+     closedTrades: closed.length,
+     wins,
+     losses,
+     winRate:
+       closed.length > 0
+         ? Number(((wins / closed.length) * 100).toFixed(1))
+         : null,
+     lossRate:
+       closed.length > 0
+         ? Number(((losses / closed.length) * 100).toFixed(1))
+         : null,
+     grossProfit: Number(grossProfit.toFixed(4)),
+     grossLoss: Number(grossLoss.toFixed(4)),
+     profitFactor:
+       grossLoss > 0
+         ? Number((grossProfit / grossLoss).toFixed(2))
+         : grossProfit > 0
+           ? 99
+           : null,
+     expectancyUsd:
+       closed.length > 0
+         ? Number((netRealizedPnl / closed.length).toFixed(4))
+         : null,
+     totalRealizedPnl: Number(totalRealizedPnl.toFixed(4)),
+     totalTradingFees: Number(totalTradingFees.toFixed(4)),
+     totalFundingFees: Number(totalFundingFees.toFixed(4)),
+     totalFees: Number(totalTradingFees.toFixed(4)),
+     netRealizedPnl: Number(netRealizedPnl.toFixed(4)),
+     todayRealizedPnl: Number(todayRealizedPnl.toFixed(4)),
+     dailyStartingEquity: Number(daily.startingEquity.toFixed(2)),
+     dailyDrawdownPct: Number(dailyDrawdownPct.toFixed(2)),
+     maxDrawdownUsd: Number(maxDrawdownUsd.toFixed(4)),
+     maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+-    learningSampleCount: store.learningSamples.length,
++    learningSampleCount: getLearningSamples(MAX_SAMPLES).length,
+     equityCurve,
+-    walkForwardReport: buildWalkForwardReport(store.learningSamples),
++    walkForwardReport: buildWalkForwardReport(getLearningSamples(MAX_SAMPLES)),
+   };
+ }
+ 
+ // ── Non-blocking Server-Side Telegram Notifier ──────────────────────────
+ 
+ export type TelegramEventType =
+   | 'SIGNAL_APPROVED'
+   | 'RISK_REJECTED'
+   | 'DEMO_ORDER_EXECUTED'
+   | 'SL_CONFIRMED'
+   | 'TP_CONFIRMED'
+   | 'POSITION_CLOSED'
+   | 'DAILY_LOSS_LIMIT'
+   | 'CRITICAL_FAILURE';
+ 
+ const TELEGRAM_DEDUPE_MS = 60_000;
+ const recentTelegramKeys = new Map<string, number>();
+ 
+ export async function notifyTelegramEvent(
+   eventType: TelegramEventType,
+   text: string,
+   dedupeKey?: string
+ ): Promise<boolean> {
+   const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+   const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
+   if (!token || !chatId) return false;
+ 
+   if (dedupeKey) {
+     const prev = recentTelegramKeys.get(dedupeKey);
+     if (prev && Date.now() - prev < TELEGRAM_DEDUPE_MS) {
+       return false;
+     }
+     recentTelegramKeys.set(dedupeKey, Date.now());
+   }
+ 
+   try {
+     const safeText = `[TURBOSCALP DEMO · ${eventType}]\n${text}`.slice(0, 3800);
+     await axios.post(
+       `https://api.telegram.org/bot${token}/sendMessage`,
+       {
+diff --git a/server/agent/executionManager.ts b/server/agent/executionManager.ts
+index 2bf356a..1d13bfb 100644
+--- a/server/agent/executionManager.ts
++++ b/server/agent/executionManager.ts
+@@ -336,197 +336,189 @@ export async function executeApprovedOrder(
+         tpParams,
+         true,
+         ctx.credentials
+       );
+       targetAlgoId = tpResp?.algoId ?? null;
+ 
+       // Verify BOTH protective orders are genuinely open via GET /fapi/v1/openAlgoOrders
+       const openAlgos = await fetchOpenAlgoOrdersSafe(
+         ctx.binanceRequest,
+         ctx.credentials,
+         plan.symbol
+       );
+       const slVerified = openAlgos.some(
+         (o) =>
+           o.clientAlgoId === stopClientAlgoId ||
+           (stopAlgoId && String(o.algoId) === String(stopAlgoId))
+       );
+       const tpVerified = openAlgos.some(
+         (o) =>
+           o.clientAlgoId === targetClientAlgoId ||
+           (targetAlgoId && String(o.algoId) === String(targetAlgoId))
+       );
+ 
+       if (!slVerified || !tpVerified) {
+         protectionError = `Protective exit verification failed on openAlgoOrders (SL=${slVerified}, TP=${tpVerified}).`;
+       }
+     } catch (algoErr: any) {
+       protectionError = algoErr?.message || 'Algo protective order rejected.';
+     }
+ 
+     const baseRecord: AgentTradeRecord = {
+       id: tradeId,
+       symbol: plan.symbol,
+       side: plan.side,
+       positionMode,
+       positionSide,
+       status: 'OPEN',
+       executionStatus: isPartial ? 'PARTIAL_PROTECTED' : 'FILLED_PROTECTED',
+       requestedQuantity: plan.quantity,
+       executedQuantity: actualQtyStr,
++      entryExecutedQuantity: actualQtyStr,
++      remainingPositionQuantity: actualQtyStr,
+       leverage: plan.leverage,
+       notionalUsd: actualNotional,
+       riskUsd: Number((actualNumericQty * slDist).toFixed(4)),
+       entryPrice: fill.avgPrice,
+       exitPrice: null,
+       markPrice: fill.avgPrice,
+       stopPrice: Number(adjustedStop),
+       takeProfitPrice: Number(adjustedTp),
+       entryOrderId: fill.orderId,
+       entryClientOrderId: plan.clientOrderId,
+       stopAlgoId,
+       stopClientAlgoId,
+       targetAlgoId,
+       targetClientAlgoId,
+       emergencyOrderId: null,
++      emergencyClientOrderId: null,
++      exitOrderIds: [],
++      settlementAsset: filter.quoteAsset,
+       stopStatus: protectionError ? 'FAILED' : 'ARMED',
+       takeProfitStatus: protectionError ? 'FAILED' : 'ARMED',
+       unrealizedPnl: 0,
+       realizedPnl: null,
+       tradingFees: 0,
+       fundingFees: 0,
+       commission: 0,
+       netPnl: null,
+       openedAt: Date.now(),
+       closedAt: null,
+       closeReason: null,
+       signalSnapshot: {
+         quantDirection: quant.direction,
+         heuristicScore: quant.heuristicScore,
+         trendStrength: quant.trendStrength,
+         rsi14: quant.rsi14,
+         ema9: quant.ema9_15m,
+         ema21: quant.ema21_15m,
+         ema50: quant.ema50_15m,
+         atr14: quant.atr14,
+         volatilityPct: quant.volatilityPct,
+         volumeRatio: quant.volumeRatio,
+         breakout: quant.breakout,
+         mtfAligned: quant.mtfAligned,
+         marketRegime: aiResult.marketRegime,
+         aiDirection: aiResult.direction,
+         aiSentiment: aiResult.sentiment,
+         aiConfidence: aiResult.confidence,
+         aiRiskFlags: aiResult.riskFlags,
+         stopDistancePct: plan.stopDistancePct,
+       },
+     };
+ 
+     if (protectionError) {
+       // Protective Exit Failure Protocol:
+-      // 1. Cancel whichever bot-owned Algo protective order succeeded
+-      await cancelAlgoOrderSafe(
+-        ctx.binanceRequest,
+-        ctx.credentials,
+-        plan.symbol,
+-        stopAlgoId,
+-        stopClientAlgoId
+-      );
+-      await cancelAlgoOrderSafe(
+-        ctx.binanceRequest,
+-        ctx.credentials,
+-        plan.symbol,
+-        targetAlgoId,
+-        targetClientAlgoId
+-      );
+-
+-      // 2. Safely close actual remaining position via MARKET
++      // Preserve any successfully installed bot-owned protective Algo order.
++      // Do not cancel the fallback stop while exposure may still exist.
++      // 1. Attempt a position-side constrained emergency MARKET close.
+       const closeSide = plan.side === 'BUY' ? 'SELL' : 'BUY';
+       const emergencyClientId = `EMG_${tradeId.slice(3, 15)}`;
++      baseRecord.emergencyClientOrderId = emergencyClientId;
+       const closeParams: Record<string, any> = {
+         symbol: plan.symbol,
+         side: closeSide,
+         type: 'MARKET',
+         quantity: actualQtyStr,
+         newClientOrderId: emergencyClientId,
+         newOrderRespType: 'RESULT',
+       };
+       if (positionMode === 'HEDGE') {
+         closeParams.positionSide = positionSide;
+       } else {
+         closeParams.reduceOnly = 'true';
+       }
+ 
+       let emergencyOrderId: number | string | null = null;
+       let verifiedFlat = false;
+       try {
+         const closeResp = await ctx.binanceRequest<any>(
+           'POST',
+           '/fapi/v1/order',
+           closeParams,
+           true,
+           ctx.credentials
+         );
+         emergencyOrderId = closeResp?.orderId ?? null;
+         // 3. Verify resulting position state on exchange
+         const posRisk = await ctx.binanceRequest<any[]>(
+           'GET',
+           '/fapi/v3/positionRisk',
+           { symbol: plan.symbol },
+           true,
+           ctx.credentials
+         );
+         const remaining = (Array.isArray(posRisk) ? posRisk : []).find(
+           (p) =>
+             p.symbol === plan.symbol &&
+             (positionMode === 'ONE_WAY' || p.positionSide === positionSide)
+         );
+         verifiedFlat = Math.abs(toNum(remaining?.positionAmt)) <= 1e-12;
+       } catch (closeErr: any) {
+         protectionError += ` | Emergency close failed: ${closeErr?.message || 'unknown'}`;
+       }
+ 
+       baseRecord.emergencyOrderId = emergencyOrderId;
+       baseRecord.status = 'EMERGENCY_CLOSED';
+-      baseRecord.executionStatus = verifiedFlat
+-        ? 'ROLLBACK_CLOSED'
+-        : 'UNCERTAIN_RECOVERY_NEEDED';
++      // A flat position does not prove surviving protective Algos are terminal.
++      // Keep recovery locked until monitor verifies both Algo states and exact fills.
++      baseRecord.executionStatus = 'UNCERTAIN_RECOVERY_NEEDED';
+ 
+       await recordTradeOpened(baseRecord);
+       await recordTradeClosed(baseRecord.id, {
+         status: 'EMERGENCY_CLOSED',
+         exitPrice: fill.avgPrice,
+         realizedPnl: 0,
+         tradingFees: 0,
+         closeReason: verifiedFlat
+           ? `ROLLBACK_FLAT: ${protectionError}`
+           : `CRITICAL_OPEN_EXPOSURE: ${protectionError}`,
+         executionStatus: baseRecord.executionStatus,
+       });
+ 
+       // 4. Pause new automated entries + 5. Create CRITICAL activity alert & Telegram
+       ctx.onPauseRequired(
+         `Protective exit failed on ${plan.symbol}; automated entries paused`
+       );
+       recordCriticalError(
+         'PROTECTIVE_EXIT_ROLLBACK',
+         `${protectionError} (verifiedFlat=${verifiedFlat})`,
+         plan.symbol
+       );
+       void notifyTelegramEvent(
+         'CRITICAL_FAILURE',
+         `CRITICAL protective exit failure on ${plan.symbol}: ${protectionError}. Emergency close flat=${verifiedFlat}. New entries PAUSED.`
+       );
+ 
+       return {
+         success: false,
+         tradeRecord: baseRecord,
+         error: protectionError,
+       };
+     }
+ 
+     await recordTradeOpened(baseRecord);
+ 
+     appendAgentLog(
+       'AGENT_5_EXECUTION',
+       'TRADE',
+       `DEMO ENTRY ${plan.side} ${actualQtyStr} ${plan.symbol} @ $${fill.avgPrice.toFixed(4)} (${plan.leverage}x) | SL Algo #${stopAlgoId} ($${adjustedStop}) | TP Algo #${targetAlgoId} ($${adjustedTp})${isPartial ? ' [PARTIAL FILL]' : ''}`,
+diff --git a/server/agent/tradeMonitor.ts b/server/agent/tradeMonitor.ts
+index 0925aea..c0f25cb 100644
+--- a/server/agent/tradeMonitor.ts
++++ b/server/agent/tradeMonitor.ts
+@@ -1,89 +1,563 @@
+ // server/agent/tradeMonitor.ts
+ // Agent 6 – Trade Monitoring & Learning Agent
+ // Monitors exchange positions, regular open orders, open Algo Orders,
+ // mark price, unrealized & realized PnL, trading fees, and funding fees.
+ // Preserves protective exits even when new entries are paused or stopped.
+ // Starts symbol cooldown on closure and saves completed trade + learning records.
+ 
+ import {
+   appendAgentLog,
+   getActiveTradeRecord,
+   notifyTelegramEvent,
+   recordCriticalError,
+   recordTradeClosed,
+   startSymbolCooldown,
+   syncDailyEquity,
+   updateOpenTradeMetrics,
+   type AgentTradeRecord,
+ } from './agentStorage.js';
+ import {
+-  cancelAlgoOrderSafe,
+   fetchOpenAlgoOrdersSafe,
+   type BinanceRequestFn,
+   type DemoCredentials,
+ } from './executionManager.js';
+ import type { AccountSnapshotInput } from './riskManager.js';
+ 
+ export interface ExchangePositionSnapshot {
+   symbol: string;
+   positionSide: string;
+   positionAmt: number;
+   entryPrice: number;
+   markPrice: number;
+   unRealizedProfit: number;
+   leverage: number;
+ }
+ 
+ export interface ExchangeStateSnapshot {
+   account: AccountSnapshotInput;
+   positions: ExchangePositionSnapshot[];
+   openOrders: any[];
+   algoOrders: any[];
+   openOrdersCount: number;
+ }
+ 
+ const toNum = (v: unknown): number => {
+   const n = Number(v);
+   return Number.isFinite(n) ? n : 0;
+ };
+ 
++function finiteExchangeNumber(value: unknown): number | null {
++  if (typeof value !== 'string' && typeof value !== 'number') return null;
++  const parsed = Number(value);
++  return Number.isFinite(parsed) ? parsed : null;
++}
++
++function normalizeExchangeOrderId(value: unknown): string | null {
++  if (typeof value === 'number') {
++    if (!Number.isSafeInteger(value) || value <= 0) return null;
++    return String(value);
++  }
++  if (typeof value !== 'string' || !/^\d+$/.test(value.trim())) return null;
++  const normalized = value.trim().replace(/^0+(?=\d)/, '');
++  return /^0+$/.test(normalized) ? null : normalized;
++}
++
++/**
++ * Called only from the exchange-flat reconciliation branch. It handles only
++ * the exact stop/target Algo IDs saved in this trade journal; it never cancels
++ * all symbol orders or any order belonging to another trade.
++ *
++ * NEW orders are canceled individually, then queried again. TRIGGERING/unknown
++ * states remain unresolved. TRIGGERED/FINISHED orders are left alone so their
++ * exact child order can be reconciled by resolveBotExitOrderIds().
++ */
++export async function cancelRemainingProtectiveAlgosAfterFlat(
++  active: AgentTradeRecord,
++  binanceRequest: BinanceRequestFn,
++  credentials: DemoCredentials
++): Promise<void> {
++  const expectedCloseSide = active.side === 'BUY' ? 'SELL' : 'BUY';
++  const terminalWithoutChild = new Set(['CANCELED', 'EXPIRED', 'REJECTED']);
++  const triggeredWithChild = new Set(['TRIGGERED', 'FINISHED']);
++  const mapJournalStatus = (exchangeStatus: string): AgentTradeRecord['stopStatus'] | null => {
++    switch (exchangeStatus) {
++      case 'CANCELED': return 'CANCELLED';
++      case 'EXPIRED': return 'EXPIRED';
++      case 'REJECTED': return 'REJECTED';
++      case 'TRIGGERED':
++      case 'FINISHED': return 'TRIGGERED';
++      default: return null;
++    }
++  };
++  const persistAlgoJournalStatus = async (label: string, exchangeStatus: string): Promise<void> => {
++    const mapped = mapJournalStatus(exchangeStatus);
++    if (label === 'Stop-loss') {
++      await updateOpenTradeMetrics(active.id, {
++        stopAlgoExchangeStatus: exchangeStatus,
++        ...(mapped ? { stopStatus: mapped } : {}),
++      });
++    } else {
++      await updateOpenTradeMetrics(active.id, {
++        takeProfitAlgoExchangeStatus: exchangeStatus,
++        ...(mapped ? { takeProfitStatus: mapped } : {}),
++      });
++    }
++  };
++  const algos = [
++    { label: 'Stop-loss', algoId: active.stopAlgoId, clientAlgoId: active.stopClientAlgoId },
++    { label: 'Take-profit', algoId: active.targetAlgoId, clientAlgoId: active.targetClientAlgoId },
++  ];
++
++  for (const algo of algos) {
++    const expectedAlgoId = normalizeExchangeOrderId(algo.algoId);
++    const expectedClientAlgoId = typeof algo.clientAlgoId === 'string' ? algo.clientAlgoId : '';
++    if (!expectedAlgoId && !expectedClientAlgoId) {
++      throw new Error(`${algo.label} Algo has no exact journal ID; protective-order cleanup cannot be verified`);
++    }
++    if (algo.algoId !== null && algo.algoId !== undefined && !expectedAlgoId) {
++      throw new Error(`${algo.label} Algo journal ID is invalid; protective-order cleanup is unresolved`);
++    }
++
++    const lookup: Record<string, any> = expectedAlgoId
++      ? { algoId: expectedAlgoId }
++      : { clientAlgoId: expectedClientAlgoId };
++    const queryExactAlgo = async (): Promise<any> => {
++      const response = await binanceRequest<any>(
++        'GET', '/fapi/v1/algoOrder', lookup, true, credentials
++      );
++      if (!response || response.symbol !== active.symbol) {
++        throw new Error(`${algo.label} Algo lookup returned a missing or different symbol`);
++      }
++      const returnedAlgoId = normalizeExchangeOrderId(response.algoId);
++      if (!returnedAlgoId) {
++        throw new Error(`${algo.label} Algo lookup did not return a valid Algo ID`);
++      }
++      if (expectedAlgoId && returnedAlgoId !== expectedAlgoId) {
++        throw new Error(`${algo.label} Algo ID does not match the exact journal ID`);
++      }
++      if (expectedClientAlgoId && response.clientAlgoId !== expectedClientAlgoId) {
++        throw new Error(`${algo.label} clientAlgoId does not match the exact journal ID`);
++      }
++      if (response.side !== expectedCloseSide || response.positionSide !== active.positionSide) {
++        throw new Error(`${algo.label} Algo side/positionSide does not match the tracked trade`);
++      }
++      return response;
++    };
++
++    let response = await queryExactAlgo();
++    let status = String(response.algoStatus || 'UNKNOWN').toUpperCase();
++    let actualOrderId = normalizeExchangeOrderId(response.actualOrderId);
++    await persistAlgoJournalStatus(algo.label, status);
++
++    if (terminalWithoutChild.has(status) && !actualOrderId) continue;
++    if (triggeredWithChild.has(status) && actualOrderId) continue;
++
++    if (status !== 'NEW' || actualOrderId) {
++      throw new Error(`${algo.label} Algo remains unresolved after the exchange-flat snapshot (status=${status}); recovery stays locked`);
++    }
++
++    let cancelError = '';
++    try {
++      await binanceRequest<any>(
++        'DELETE', '/fapi/v1/algoOrder', lookup, true, credentials
++      );
++    } catch (err: any) {
++      // The trigger can race with DELETE. Always re-query the exact Algo before
++      // deciding whether cancellation failed or the order became a child order.
++      cancelError = err?.message || String(err);
++    }
++
++    response = await queryExactAlgo();
++    status = String(response.algoStatus || 'UNKNOWN').toUpperCase();
++    actualOrderId = normalizeExchangeOrderId(response.actualOrderId);
++    await persistAlgoJournalStatus(algo.label, status);
++
++    if (terminalWithoutChild.has(status) && !actualOrderId) continue;
++    if (triggeredWithChild.has(status) && actualOrderId) continue;
++    if (status === 'NEW') {
++      const detail = cancelError ? `; cancel response: ${cancelError}` : '';
++      throw new Error(`${algo.label} Algo is still NEW after individual cancellation and exact status re-query${detail}`);
++    }
++    throw new Error(`${algo.label} Algo did not reach a verifiable terminal/triggered state after cancellation (status=${status}); recovery stays locked`);
++  }
++}
++
++/**
++ * Verify all fills for the exact entry order and account for entry commissions.
++ * Entry fees are part of net trade PnL and must not be omitted from learning.
++ */
++export function verifyEntryFills(
++  active: AgentTradeRecord,
++  fills: any[],
++  now = Date.now()
++): number {
++  const settlementAsset = String(active.settlementAsset || '').trim();
++  const entryOrderId = normalizeExchangeOrderId(active.entryOrderId);
++  if (!settlementAsset) throw new Error('Trade journal has no settlement asset; outcome cannot be verified');
++  if (!entryOrderId) throw new Error('Trade journal has no valid exact entry order ID');
++  if (!Array.isArray(fills) || fills.length === 0 || fills.length >= 1000) {
++    throw new Error('Exact entry-order fill history is empty, invalid, or may be truncated');
++  }
++
++  const expectedQty = finiteExchangeNumber(active.entryExecutedQuantity);
++  if (expectedQty === null || expectedQty <= 0) throw new Error('Journal lacks a valid immutable original entry quantity; automatic entry reconciliation is disabled for this legacy record');
++  const earliest = active.openedAt - 5 * 60_000;
++  const latest = Math.min(now + 60_000, active.openedAt + 5 * 60_000);
++  let totalQty = 0;
++  let entryFees = 0;
++  const seenTradeIds = new Set<string>();
++
++  for (const fill of fills) {
++    if (normalizeExchangeOrderId(fill?.orderId) !== entryOrderId) {
++      throw new Error('An entry fill does not match the exact journal entry order ID');
++    }
++    if (fill?.symbol !== active.symbol) throw new Error('Entry fill symbol mismatch');
++    if (fill?.side !== active.side) throw new Error('Entry fill side mismatch');
++    if (fill?.positionSide !== active.positionSide) throw new Error('Entry fill positionSide mismatch');
++
++    const tradeId = normalizeExchangeOrderId(fill?.id);
++    if (!tradeId || seenTradeIds.has(tradeId)) throw new Error('Entry fill trade ID is missing or duplicated');
++    seenTradeIds.add(tradeId);
++
++    const qty = finiteExchangeNumber(fill?.qty);
++    const price = finiteExchangeNumber(fill?.price);
++    const realized = finiteExchangeNumber(fill?.realizedPnl);
++    const commission = finiteExchangeNumber(fill?.commission);
++    const fillTime = finiteExchangeNumber(fill?.time);
++    if (qty === null || qty <= 0 || price === null || price <= 0 || realized === null ||
++        Math.abs(realized) > 1e-8 || commission === null || commission < 0 || fillTime === null) {
++      throw new Error('Entry fill contains missing or invalid financial fields');
++    }
++    if (fillTime < earliest || fillTime > latest) {
++      throw new Error('Entry fill timestamp is outside the journal entry window');
++    }
++    if (fill?.commissionAsset !== settlementAsset || fill?.marginAsset !== settlementAsset) {
++      throw new Error('Entry fill commission/margin asset does not match the journal settlement asset');
++    }
++
++    totalQty += qty;
++    entryFees += commission;
++  }
++
++  const quantityTolerance = Math.max(1e-10, expectedQty * 1e-8);
++  if (Math.abs(totalQty - expectedQty) > quantityTolerance) {
++    throw new Error(`Entry fill quantity mismatch (expected ${expectedQty}, matched ${totalQty})`);
++  }
++  if (!Number.isFinite(entryFees)) throw new Error('Entry commissions produced an invalid total');
++  return entryFees;
++}
++
++export interface ResolvedBotExitOrders {
++  orderIds: string[];
++  executedQtyByOrderId: Record<string, number>;
++}
++
++/**
++ * Verify a complete close using fills from exact Binance order IDs.
++ * Every order's fill total must independently match its exchange executedQty.
++ * Funding rows are deliberately rejected: income history does not identify
++ * the Hedge position side, so symbol/time matching alone is not sufficient.
++ */
++export function verifyClosingFills(
++  active: AgentTradeRecord,
++  closingOrderIds: string[],
++  expectedExecutedQtyByOrderId: Record<string, number>,
++  fills: any[],
++  fundingRows: any[],
++  now = Date.now()
++): { exitPrice: number; realizedPnl: number; tradingFees: number; fundingFees: number } {
++  const settlementAsset = String(active.settlementAsset || '').trim();
++  if (!settlementAsset) throw new Error('Trade journal has no settlement asset; outcome cannot be verified');
++  if (!Array.isArray(closingOrderIds) || closingOrderIds.length === 0) {
++    throw new Error('No exact bot-owned closing order ID was identified');
++  }
++  const normalizedIds = closingOrderIds.map(normalizeExchangeOrderId);
++  if (normalizedIds.some((id) => !id) || new Set(normalizedIds).size !== normalizedIds.length) {
++    throw new Error('Closing order IDs are invalid or duplicated');
++  }
++  const allowedOrderIds = new Set(normalizedIds as string[]);
++  if (!expectedExecutedQtyByOrderId || typeof expectedExecutedQtyByOrderId !== 'object') {
++    throw new Error('Exchange executed quantity map is missing for exact closing orders');
++  }
++  const expectedQtyKeys = Object.keys(expectedExecutedQtyByOrderId).sort();
++  const allowedQtyKeys = Array.from(allowedOrderIds).sort();
++  if (expectedQtyKeys.length !== allowedQtyKeys.length ||
++      expectedQtyKeys.some((id, index) => id !== allowedQtyKeys[index])) {
++    throw new Error('Per-order executed quantity map does not exactly match the closing order IDs');
++  }
++  const expectedQtyByOrder = new Map<string, number>();
++  for (const id of allowedOrderIds) {
++    const orderQty = finiteExchangeNumber(expectedExecutedQtyByOrderId[id]);
++    if (orderQty === null || orderQty <= 0) {
++      throw new Error(`Closing order ${id} has an invalid exchange executedQty`);
++    }
++    expectedQtyByOrder.set(id, orderQty);
++  }
++  if (!Array.isArray(fills) || fills.length === 0) {
++    throw new Error('Exact closing-order fill history is empty or may be truncated');
++  }
++
++  const expectedSide = active.side === 'BUY' ? 'SELL' : 'BUY';
++  const expectedQty = finiteExchangeNumber(active.entryExecutedQuantity);
++  if (expectedQty === null || expectedQty <= 0) {
++    throw new Error('Journal lacks a valid immutable original entry quantity; automatic closing reconciliation is disabled for this legacy record');
++  }
++
++  let totalQty = 0;
++  let totalQuote = 0;
++  let realizedPnl = 0;
++  let tradingFees = 0;
++  const seenTradeIds = new Set<string>();
++  const fillsPerOrder = new Map<string, number>();
++  const quantityPerOrder = new Map<string, number>();
++
++  for (const fill of fills) {
++    const orderId = normalizeExchangeOrderId(fill?.orderId);
++    if (!orderId || !allowedOrderIds.has(orderId)) {
++      throw new Error('A returned fill does not match one of the exact closing order IDs');
++    }
++    if (fill?.symbol !== active.symbol) throw new Error('Closing fill symbol mismatch');
++    if (fill?.side !== expectedSide) throw new Error('Closing fill side mismatch');
++    if (fill?.positionSide !== active.positionSide) throw new Error('Closing fill positionSide mismatch');
++
++    const tradeId = normalizeExchangeOrderId(fill?.id);
++    if (!tradeId || seenTradeIds.has(tradeId)) throw new Error('Closing fill trade ID is missing or duplicated');
++    seenTradeIds.add(tradeId);
++
++    const qty = finiteExchangeNumber(fill?.qty);
++    const price = finiteExchangeNumber(fill?.price);
++    const fillRealized = finiteExchangeNumber(fill?.realizedPnl);
++    const commission = finiteExchangeNumber(fill?.commission);
++    const fillTime = finiteExchangeNumber(fill?.time);
++    if (qty === null || qty <= 0 || price === null || price <= 0 || fillRealized === null ||
++        commission === null || commission < 0 || fillTime === null) {
++      throw new Error('Closing fill contains missing or invalid financial fields');
++    }
++    if (fillTime < active.openedAt - 2_000 || fillTime > now + 60_000) {
++      throw new Error('Closing fill timestamp is outside the tracked trade window');
++    }
++    if (fill?.commissionAsset !== settlementAsset || fill?.marginAsset !== settlementAsset) {
++      throw new Error('Closing fill commission/margin asset does not match the journal settlement asset');
++    }
++
++    totalQty += qty;
++    totalQuote += qty * price;
++    realizedPnl += fillRealized;
++    tradingFees += commission;
++    fillsPerOrder.set(orderId, (fillsPerOrder.get(orderId) || 0) + 1);
++    quantityPerOrder.set(orderId, (quantityPerOrder.get(orderId) || 0) + qty);
++  }
++
++  for (const orderId of allowedOrderIds) {
++    if (!fillsPerOrder.has(orderId)) throw new Error(`No fills were returned for closing order ${orderId}`);
++    const expectedOrderQty = expectedQtyByOrder.get(orderId) as number;
++    const matchedOrderQty = quantityPerOrder.get(orderId) || 0;
++    const orderTolerance = Math.max(1e-10, expectedOrderQty * 1e-8);
++    if (Math.abs(matchedOrderQty - expectedOrderQty) > orderTolerance) {
++      throw new Error(`Per-order executed quantity mismatch for ${orderId} (exchange=${expectedOrderQty}, fills=${matchedOrderQty})`);
++    }
++  }
++
++  const quantityTolerance = Math.max(1e-10, expectedQty * 1e-8);
++  if (Math.abs(totalQty - expectedQty) > quantityTolerance) {
++    throw new Error(`Closing fill quantity mismatch (expected ${expectedQty}, matched ${totalQty})`);
++  }
++
++  const previouslyAccruedFunding = finiteExchangeNumber(active.fundingFees);
++  if (previouslyAccruedFunding !== null && Math.abs(previouslyAccruedFunding) > 1e-10) {
++    throw new Error('Journal contains previously accrued symbol-level funding that cannot be attributed to this position side');
++  }
++  if (!Array.isArray(fundingRows)) throw new Error('Binance returned an invalid funding history response');
++  if (fundingRows.length >= 1000) throw new Error('Funding history may be truncated; reconciliation remains pending');
++  if (fundingRows.length > 0) {
++    // Funding rows do not identify Hedge positionSide. Do not guess which position received/paid them.
++    throw new Error('Funding fee rows exist but cannot be uniquely attributed to this position side');
++  }
++
++  const exitPrice = totalQuote / totalQty;
++  if (!Number.isFinite(exitPrice) || exitPrice <= 0 || !Number.isFinite(realizedPnl) ||
++      !Number.isFinite(tradingFees)) {
++    throw new Error('Matched close fills produced invalid financial totals');
++  }
++  return { exitPrice, realizedPnl, tradingFees, fundingFees: 0 };
++}
++
++export async function resolveBotExitOrderIds(
++  active: AgentTradeRecord,
++  binanceRequest: BinanceRequestFn,
++  credentials: DemoCredentials
++): Promise<ResolvedBotExitOrders> {
++  const terminalOrderStatuses = new Set([
++    'FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED',
++  ]);
++  const expectedCloseSide = active.side === 'BUY' ? 'SELL' : 'BUY';
++  const closingCandidates = new Set<string>();
++  const confirmedClosingIds = new Set<string>();
++  const confirmedExecutedQtyByOrderId: Record<string, number> = {};
++
++  const queryAndValidateOrder = async (
++    lookup: Record<string, any>,
++    expectedOrderId: string | null,
++    expectedClientOrderId: string | null,
++    label: string
++  ): Promise<{ orderId: string; executedQty: number } | null> => {
++    let order: any;
++    try {
++      order = await binanceRequest<any>(
++        'GET', '/fapi/v1/order', { symbol: active.symbol, ...lookup }, true, credentials
++      );
++    } catch (err: any) {
++      throw new Error(
++        `${label} order history is unavailable; Binance may have aged out an unfilled canceled order. Do not assume its status. Use the audited manual evidence-based recovery workflow. ${err?.message || ''}`.trim()
++      );
++    }
++    if (!order || order.symbol !== active.symbol) {
++      throw new Error(`${label} order lookup returned a missing or different symbol; manual evidence-based recovery is required`);
++    }
++    const returnedId = normalizeExchangeOrderId(order.orderId);
++    if (!returnedId || (expectedOrderId && returnedId !== expectedOrderId)) {
++      throw new Error(`${label} order ID does not match the requested/journal order ID`);
++    }
++    if (expectedClientOrderId && order.clientOrderId !== expectedClientOrderId) {
++      throw new Error(`${label} clientOrderId does not match the journal`);
++    }
++    if (order.side !== expectedCloseSide) throw new Error(`${label} order side mismatch`);
++    if (order.positionSide !== active.positionSide) throw new Error(`${label} order positionSide mismatch`);
++
++    const status = String(order.status || 'UNKNOWN').toUpperCase();
++    const executedQty = finiteExchangeNumber(order.executedQty);
++    if (executedQty === null || executedQty < 0) {
++      throw new Error(`${label} order has missing or invalid executedQty`);
++    }
++    if (!terminalOrderStatuses.has(status)) {
++      throw new Error(`${label} order remains non-terminal (${status}); recovery must stay locked`);
++    }
++    if (executedQty === 0) return null; // Terminal zero-fill orders are verified but do not contribute close quantity.
++    return { orderId: returnedId, executedQty };
++  };
++
++  // Query emergency orders even when the numeric order ID was already saved.
++  // A terminal zero-fill emergency order must not be added to fill reconciliation.
++  const emergencyId = normalizeExchangeOrderId(active.emergencyOrderId);
++  if (emergencyId || active.emergencyClientOrderId) {
++    const emergencyLookup = emergencyId
++      ? { orderId: emergencyId }
++      : { origClientOrderId: active.emergencyClientOrderId };
++    const emergency = await queryAndValidateOrder(
++      emergencyLookup,
++      emergencyId,
++      active.emergencyClientOrderId || null,
++      'Emergency close'
++    );
++    if (emergency) closingCandidates.add(emergency.orderId);
++  }
++
++  // Revalidate all previously recovered actual child-order IDs on every retry.
++  for (const value of active.exitOrderIds || []) {
++    const id = normalizeExchangeOrderId(value);
++    if (id) closingCandidates.add(id);
++  }
++
++  // Always re-query both bot-owned conditional Algo orders. Never cancel them here.
++  const algos = [
++    { algoId: active.stopAlgoId, clientAlgoId: active.stopClientAlgoId },
++    { algoId: active.targetAlgoId, clientAlgoId: active.targetClientAlgoId },
++  ];
++  for (const algo of algos) {
++    if (!algo.algoId && !algo.clientAlgoId) continue;
++    const lookup: Record<string, any> = algo.algoId
++      ? { algoId: algo.algoId }
++      : { clientAlgoId: algo.clientAlgoId };
++    let response: any;
++    try {
++      response = await binanceRequest<any>(
++        'GET', '/fapi/v1/algoOrder', lookup, true, credentials
++      );
++    } catch (err: any) {
++      throw new Error(
++        `Binance algo-order history is unavailable; canceled/expired no-fill Algo history may be retained for only three days. Do not assume the order is terminal. Use the audited manual evidence-based recovery workflow. ${err?.message || ''}`.trim()
++      );
++    }
++    if (!response || response.symbol !== active.symbol) {
++      throw new Error('Binance algo-order lookup returned a different or missing symbol; manual evidence-based recovery is required');
++    }
++    if (algo.algoId && String(response.algoId) !== String(algo.algoId)) {
++      throw new Error('Binance algo-order ID does not match the journal');
++    }
++    if (!algo.algoId && algo.clientAlgoId && response.clientAlgoId !== algo.clientAlgoId) {
++      throw new Error('Binance clientAlgoId does not match the journal');
++    }
++    const algoStatus = String(response.algoStatus || 'UNKNOWN').toUpperCase();
++    const actualOrderId = normalizeExchangeOrderId(response.actualOrderId);
++    if (actualOrderId) {
++      if (!['TRIGGERED', 'FINISHED'].includes(algoStatus)) {
++        throw new Error(`Algo order has child order ${actualOrderId} but is not in a terminal triggered state (${algoStatus})`);
++      }
++      closingCandidates.add(actualOrderId);
++    } else if (!['CANCELED', 'EXPIRED', 'REJECTED'].includes(algoStatus)) {
++      throw new Error(`Protective algo order remains active or unresolved (status ${algoStatus}); manual recovery is required before finalizing the trade`);
++    }
++  }
++
++  // Validate the actual exchange order for every stored/triggered child ID.
++  // A triggered child with zero terminal fills is ignored; another exact order
++  // must still account for the complete tracked position quantity.
++  for (const id of closingCandidates) {
++    const verified = await queryAndValidateOrder(
++      { orderId: id }, id, null, `Closing order ${id}`
++    );
++    if (verified) {
++      confirmedClosingIds.add(verified.orderId);
++      confirmedExecutedQtyByOrderId[verified.orderId] = verified.executedQty;
++    }
++  }
++
++  if (confirmedClosingIds.size === 0) {
++    throw new Error('No terminal closing order with executed fills could be recovered; use manual evidence-based recovery if Binance history is unavailable');
++  }
++  return {
++    orderIds: Array.from(confirmedClosingIds),
++    executedQtyByOrderId: confirmedExecutedQtyByOrderId,
++  };
++}
++
+ export async function readExchangeSnapshot(
+   binanceRequest: BinanceRequestFn,
+   credentials: DemoCredentials | null
+ ): Promise<ExchangeStateSnapshot> {
+   if (!credentials?.apiKey || !credentials?.apiSecret) {
+     return {
+       account: {
+         connected: false,
+         canTrade: false,
+         availableBalance: 0,
+         totalWalletBalance: 0,
+         totalUnrealizedProfit: 0,
+       },
+       positions: [],
+       openOrders: [],
+       algoOrders: [],
+       openOrdersCount: 0,
+     };
+   }
+ 
+   const [acct, accountConfigSettled, posRisk, openOrders, algoOrders] =
+     await Promise.all([
+       binanceRequest<any>('GET', '/fapi/v3/account', {}, true, credentials),
+       binanceRequest<any>(
+         'GET',
+         '/fapi/v1/accountConfig',
+         {},
+         true,
+         credentials
+       ).catch(() => null),
+       binanceRequest<any[]>(
+         'GET',
+         '/fapi/v3/positionRisk',
+         {},
+         true,
+         credentials
+       ),
+       binanceRequest<any[]>('GET', '/fapi/v1/openOrders', {}, true, credentials),
+       fetchOpenAlgoOrdersSafe(binanceRequest, credentials),
+     ]);
+@@ -148,200 +622,275 @@ export async function reconcilePositionAndOrders(
+   activeTradeStillOpen: boolean;
+   reconcileNote: string;
+ }> {
+   const snapshot = await readExchangeSnapshot(binanceRequest, credentials);
+   const active = getActiveTradeRecord();
+ 
+   if (!credentials?.apiKey || !credentials?.apiSecret) {
+     return {
+       snapshot,
+       activeTradeStillOpen: Boolean(active),
+       reconcileNote: active
+         ? `Awaiting Demo reconnect to reconcile ${active.symbol}`
+         : 'Monitoring idle (Demo API disconnected)',
+     };
+   }
+ 
+   if (!active) {
+     if (snapshot.positions.length > 0) {
+       const p = snapshot.positions[0];
+       return {
+         snapshot,
+         activeTradeStillOpen: true,
+         reconcileNote: `External open Demo position detected: ${p.symbol} (${p.positionAmt})`,
+       };
+     }
+     return {
+       snapshot,
+       activeTradeStillOpen: false,
+       reconcileNote: `Account reconciled · $0 uPnL · ${snapshot.openOrdersCount} open order(s)`,
+     };
+   }
+ 
+   // Reconcile the bot-tracked OPEN trade against real Binance Demo state
+   const livePos = snapshot.positions.find(
+     (p) =>
+       p.symbol === active.symbol &&
+       (active.positionMode === 'ONE_WAY' || p.positionSide === active.positionSide)
+   );
+ 
+   if (!livePos) {
+-    // Position became flat: query exchange realized PnL, trading commissions, funding fees, and last trade exit price
++    // A flat exchange position is not enough. Resolve the actual bot-owned
++    // closing order(s), then account for every fill from those exact order IDs.
++    let financialsVerified = false;
++    let reconciliationError = 'Exact closing-order history was unavailable';
+     let realizedPnl = 0;
+     let tradingFees = 0;
+     let fundingFees = 0;
+-    let exitPrice: number | null = active.markPrice;
++    let exitPrice: number | null = null;
++    let closingOrderIds: string[] = [];
++    let closingExecutedQtyByOrderId: Record<string, number> = {};
+ 
+     try {
+-      const [incomes, userTrades] = await Promise.all([
+-        binanceRequest<any[]>(
+-          'GET',
+-          '/fapi/v1/income',
+-          { symbol: active.symbol, startTime: active.openedAt - 5_000, limit: 100 },
+-          true,
+-          credentials
+-        ),
+-        binanceRequest<any[]>(
+-          'GET',
+-          '/fapi/v1/userTrades',
+-          { symbol: active.symbol, startTime: active.openedAt - 5_000, limit: 50 },
+-          true,
+-          credentials
+-        ),
+-      ]);
+-
+-      if (Array.isArray(incomes)) {
+-        for (const inc of incomes) {
+-          const amt = toNum(inc.income);
+-          if (inc.incomeType === 'REALIZED_PNL') realizedPnl += amt;
+-          else if (inc.incomeType === 'COMMISSION') tradingFees += Math.abs(amt);
+-          else if (inc.incomeType === 'FUNDING_FEE') fundingFees += amt;
+-        }
++      const now = Date.now();
++      if (!Number.isFinite(active.openedAt) || active.openedAt <= 0 ||
++          active.openedAt < now - 90 * 24 * 60 * 60 * 1000) {
++        throw new Error('Trade is outside the reliable Binance user-trade/income-history retention window');
+       }
+-      if (Array.isArray(userTrades) && userTrades.length > 0) {
+-        const lastFill = userTrades[userTrades.length - 1];
+-        const px = toNum(lastFill.price);
+-        if (px > 0) exitPrice = px;
++      // The just-read exchange snapshot is flat. Cancel only this trade's exact
++      // still-NEW protective Algos, then verify both Algos again before fills.
++      await cancelRemainingProtectiveAlgosAfterFlat(active, binanceRequest, credentials);
++      const resolvedClosingOrders = await resolveBotExitOrderIds(active, binanceRequest, credentials);
++      closingOrderIds = resolvedClosingOrders.orderIds;
++      closingExecutedQtyByOrderId = resolvedClosingOrders.executedQtyByOrderId;
++      await updateOpenTradeMetrics(active.id, { exitOrderIds: closingOrderIds });
++
++      const entryOrderId = normalizeExchangeOrderId(active.entryOrderId);
++      if (!entryOrderId) throw new Error('Journal entry order ID is unavailable; entry commission cannot be verified');
++      const entryStartTime = Math.max(0, active.openedAt - 5 * 60_000);
++      const entryEndTime = Math.min(now, active.openedAt + 5 * 60_000);
++      if (entryEndTime < entryStartTime) throw new Error('Invalid entry-fill history time window');
++      const entryFills = await binanceRequest<any[]>(
++        'GET',
++        '/fapi/v1/userTrades',
++        {
++          symbol: active.symbol,
++          orderId: entryOrderId,
++          startTime: entryStartTime,
++          endTime: entryEndTime,
++          limit: 1000,
++        },
++        true,
++        credentials
++      );
++      const entryTradingFees = verifyEntryFills(active, entryFills, now);
++
++      const fillResponses = await Promise.all(
++        closingOrderIds.map((orderId) =>
++          binanceRequest<any[]>(
++            'GET',
++            '/fapi/v1/userTrades',
++            {
++              symbol: active.symbol,
++              orderId,
++              startTime: Math.max(active.openedAt - 2_000, now - 6 * 24 * 60 * 60 * 1000),
++              endTime: now,
++              limit: 1000,
++            },
++            true,
++            credentials
++          )
++        )
++      );
++      if (fillResponses.some((rows) => !Array.isArray(rows) || rows.length >= 1000)) {
++        throw new Error('Binance returned invalid or potentially truncated exact-order userTrades history');
+       }
+-    } catch {
+-      // Fallback safely if income endpoint returns partial info
++      const allFills = (fillResponses as any[][]).reduce((all, rows) => all.concat(rows), [] as any[]);
++
++      const fundingRows = await binanceRequest<any[]>(
++        'GET',
++        '/fapi/v1/income',
++        {
++          symbol: active.symbol,
++          incomeType: 'FUNDING_FEE',
++          startTime: active.openedAt,
++          endTime: now,
++          limit: 1000,
++        },
++        true,
++        credentials
++      );
++
++      const verified = verifyClosingFills(
++        active, closingOrderIds, closingExecutedQtyByOrderId, allFills, fundingRows, now
++      );
++      exitPrice = verified.exitPrice;
++      realizedPnl = verified.realizedPnl;
++      // Include both entry and exit commissions in net PnL.
++      tradingFees = entryTradingFees + verified.tradingFees;
++      fundingFees = verified.fundingFees;
++      financialsVerified = true;
++    } catch (err: any) {
++      reconciliationError = err?.message || 'Unable to verify exact Binance closing fills';
+     }
+ 
+-    // Cancel any leftover bot-owned protective Algo orders cleanly
+-    await cancelAlgoOrderSafe(
+-      binanceRequest,
+-      credentials,
+-      active.symbol,
+-      active.stopAlgoId,
+-      active.stopClientAlgoId
+-    );
+-    await cancelAlgoOrderSafe(
+-      binanceRequest,
+-      credentials,
+-      active.symbol,
+-      active.targetAlgoId,
+-      active.targetClientAlgoId
+-    );
++    if (!financialsVerified) {
++      // Never cancel protective orders during recovery. Keep the trade locked
++      // until the exact close and financial history can be independently verified.
++      const alreadyPending = active.executionStatus === 'UNCERTAIN_RECOVERY_NEEDED';
++      await updateOpenTradeMetrics(active.id, {
++        executionStatus: 'UNCERTAIN_RECOVERY_NEEDED',
++        ...(closingOrderIds.length > 0 ? { exitOrderIds: closingOrderIds } : {}),
++      });
++      if (!alreadyPending) {
++        recordCriticalError(
++          'MONITOR_FINANCIAL_RECONCILIATION',
++          `${active.symbol} is flat on the exchange, but exact PnL/fees could not be verified: ${reconciliationError}`,
++          active.symbol
++        );
++        appendAgentLog(
++          'AGENT_6_MONITOR',
++          'WARN',
++          `${active.symbol} is exchange-flat, but exact financial reconciliation is pending. Protective algo orders were left untouched; new entries must remain paused.`,
++          active.symbol
++        );
++      }
++      return {
++        snapshot,
++        activeTradeStillOpen: true,
++        reconcileNote: `${active.symbol} is flat on exchange; exact financial history is unverified. Recovery remains pending.`,
++      };
++    }
+ 
+     const closed = await recordTradeClosed(active.id, {
+       status: 'CLOSED',
+       exitPrice,
+       realizedPnl,
+       tradingFees,
+       fundingFees,
+-      closeReason: 'EXCHANGE_FLAT_RECONCILED',
++      closeReason: 'EXCHANGE_FLAT_EXACT_ORDER_RECONCILED',
+       executionStatus: 'CLOSED',
++      financialsVerified: true,
+     });
+ 
+     await startSymbolCooldown(active.symbol, cooldownMinutes);
+ 
+     const netPnl = closed?.netPnl ?? realizedPnl - tradingFees + fundingFees;
+     appendAgentLog(
+       'AGENT_6_MONITOR',
+       'TRADE',
+-      `${active.symbol} closed on exchange · realized=${realizedPnl.toFixed(4)} USDT · fees=${tradingFees.toFixed(4)} · funding=${fundingFees.toFixed(4)} · net=${netPnl.toFixed(4)} USDT · ${cooldownMinutes}m cooldown started`,
++      `${active.symbol} closed on exchange · exact fills=${closingOrderIds.join(',')} · realized=${realizedPnl.toFixed(4)} ${active.settlementAsset} · fees=${tradingFees.toFixed(4)} · funding=${fundingFees.toFixed(4)} · net=${netPnl.toFixed(4)} ${active.settlementAsset} · ${cooldownMinutes}m cooldown started`,
+       active.symbol
+     );
+ 
+     void notifyTelegramEvent(
+       'POSITION_CLOSED',
+-      `${active.symbol} ${active.side} closed @ $${(exitPrice ?? active.entryPrice).toFixed(4)}\nNet PnL: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(4)} USDT (Realized ${realizedPnl.toFixed(4)}, Fees ${tradingFees.toFixed(4)}, Funding ${fundingFees.toFixed(4)})`
++      `${active.symbol} ${active.side} closed @ $${exitPrice!.toFixed(4)}\nNet PnL: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(4)} ${active.settlementAsset} (Realized ${realizedPnl.toFixed(4)}, Fees ${tradingFees.toFixed(4)}, Funding ${fundingFees.toFixed(4)})`
+     );
+ 
+     return {
+       snapshot,
+       activeTradeStillOpen: false,
+-      reconcileNote: `Closed ${active.symbol} reconciled (net ${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(2)})`,
++      reconcileNote: `Closed ${active.symbol} reconciled from exact order fills (net ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(2)})`,
+     };
+   }
+ 
+   // Still open: reconcile mark price, unrealized PnL, and protective Algo Order status
+   const matchingAlgos = snapshot.algoOrders.filter(
+     (o: any) => o.symbol === active.symbol
+   );
+   const slAlive = matchingAlgos.some(
+     (o: any) =>
+       o.clientAlgoId === active.stopClientAlgoId ||
+       (active.stopAlgoId && String(o.algoId) === String(active.stopAlgoId))
+   );
+   const tpAlive = matchingAlgos.some(
+     (o: any) =>
+       o.clientAlgoId === active.targetClientAlgoId ||
+       (active.targetAlgoId && String(o.algoId) === String(active.targetAlgoId))
+   );
+ 
+   // Also sample accrued funding fees while open
+   let accruedFunding = active.fundingFees ?? 0;
+   try {
+     const fundingRows = await binanceRequest<any[]>(
+       'GET',
+       '/fapi/v1/income',
+       {
+         symbol: active.symbol,
+         incomeType: 'FUNDING_FEE',
+         startTime: active.openedAt,
+         limit: 50,
+       },
+       true,
+       credentials
+     );
+     if (Array.isArray(fundingRows)) {
+-      accruedFunding = fundingRows.reduce((s, r) => s + toNum(r.income), 0);
++      const validRows = fundingRows.filter(
++        (row: any) =>
++          row?.symbol === active.symbol &&
++          row?.incomeType === 'FUNDING_FEE' &&
++          row?.asset === active.settlementAsset &&
++          finiteExchangeNumber(row?.income) !== null
++      );
++      if (validRows.length === fundingRows.length) {
++        accruedFunding = validRows.reduce((sum: number, row: any) => sum + Number(row.income), 0);
++      }
+     }
+   } catch {
+     // Non-fatal
+   }
+ 
+   if (!slAlive) {
+     recordCriticalError(
+       'MONITOR_MISSING_SL',
+       `Protective STOP_MARKET Algo order missing for open ${active.symbol} position.`,
+       active.symbol
+     );
+   }
+ 
+   await updateOpenTradeMetrics(active.id, {
+     markPrice: livePos.markPrice,
+     entryPrice: livePos.entryPrice > 0 ? livePos.entryPrice : active.entryPrice,
+-    executedQuantity: String(Math.abs(livePos.positionAmt)),
++    remainingPositionQuantity: String(Math.abs(livePos.positionAmt)),
+     unrealizedPnl: livePos.unRealizedProfit,
+     fundingFees: accruedFunding,
+     stopStatus: slAlive ? 'ARMED' : 'FAILED',
+     takeProfitStatus: tpAlive ? 'ARMED' : 'FAILED',
+   });
+ 
+   return {
+     snapshot,
+     activeTradeStillOpen: true,
+     reconcileNote: `${active.symbol} OPEN · entry=$${livePos.entryPrice.toFixed(4)} mark=$${livePos.markPrice.toFixed(4)} uPnL=${livePos.unRealizedProfit >= 0 ? '+' : ''}$${livePos.unRealizedProfit.toFixed(2)}`,
+   };
+ }
+ 
+ export function markUncertainStartupTrades(active: AgentTradeRecord | null): void {
+   if (!active) return;
+   appendAgentLog(
+     'AGENT_6_MONITOR',
+     'WARN',
+     `Server restarted with OPEN trade ${active.symbol} (entry=${active.entryPrice}, SL Algo #${active.stopAlgoId}, TP Algo #${active.targetAlgoId}). Auto-trading remains DISABLED until explicit resumption; monitoring continues.`,
+     active.symbol
+   );
+ }
